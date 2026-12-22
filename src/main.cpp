@@ -403,10 +403,12 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_state.stage = Event::bus()->m_events.render.stage.listen([](Event::SRenderStageEvent event) {
         if (!event.context || !event.monitor)
             return;
-        if (event.stage == RENDER_POST_WINDOW && master()) {
-            const float time = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_state.start).count();
-            Garland::onPostWindow(event.context->get(), event.monitor, time);
-        }
+        if (event.stage == RENDER_PRE_WINDOWS)
+            Garland::onPreWindows();
+        if (event.stage == RENDER_POST_WINDOW && master())
+            Garland::onPostWindow(event.context->get(), event.monitor);
+        if (event.stage == RENDER_POST_WINDOWS && master())
+            Garland::onPostWindows(event.context->get(), event.monitor);
         if (event.stage != RENDER_POST_WINDOWS || !visibleOn(event.monitor))
             return;
         event.context->get().m_pass.add(makeUnique<CSnowPassElement>());
@@ -428,7 +430,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                                                           });
     HyprlandAPI::addLuaFunction(handle, "xmas", "toggle", luaToggle);
 
-    return {"xmas", "New Year effects", "blackcityskyline", "0.2"};
+    return {"xmas", "New Year effects", "blackcityskyline", "0.3"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

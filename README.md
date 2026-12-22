@@ -1,6 +1,6 @@
 # hyprland-xmas
 
-New Year effects plugin for Hyprland 0.57 (C++ and OpenGL). Current stage: falling snow with parallax and cursor wind, and a garland hung on the focused window.
+New Year effects plugin for Hyprland 0.57 (C++ and OpenGL). Current stage: falling snow with parallax and cursor wind, and one garland strung through the gaps of the tiled layout.
 
 ## Try it
 
@@ -28,16 +28,17 @@ hyprctl plugin unload "$PWD/xmas.so"
 | `cursor_wind` | 1.0 | 0–10 |
 | `cursor_push` | 90 px | 0–400 |
 | `fps` | 30 | 10–240 |
-| `garland` | true | needs window borders enabled |
-| `garland_slack` | 0.5 | 0–1 |
-| `garland_density` | 1.0 | 0.5–1.8 |
+| `garland` | true | one garland over the tiled windows |
+| `garland_borders` | true | true: only windows with compositor borders; false: regardless of borders |
+| `garland_focus` | true | lamps touching the focused window change colour |
+| `garland_focus_color` | `0xff7fc8ff` | that colour |
 | `garland_glow` | 0.55 | 0–1 |
 | `garland_wire` | 0 | 0 copper, 1 green |
-| `garland_seed` | 3 | rehang variant |
+| `garland_seed` | 4 | rehang variant |
 | `garland_fps` | 15 | 5–60 |
 
 ```lua
-hl.config({ plugin = { xmas = { density = 0.6, wind = 30 } } })
+hl.config({ plugin = { xmas = { density = 0.6, garland_borders = false, garland_focus_color = "rgb(ff6a6a)" } } })
 hl.bind("SUPER + F12", function() hl.plugin.xmas.toggle() end)
 ```
 

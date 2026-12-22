@@ -2,7 +2,7 @@
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/render/Context.hpp>
 
-// Drape garland hung on the focused window.
+// One garland over the tiled windows of a workspace.
 namespace Garland {
     void initConfig(HANDLE handle);
     void initGL(GLuint program);
@@ -10,6 +10,8 @@ namespace Garland {
 
     // Advance animation and damage what changed. Returns ms until the next tick is wanted.
     int  tick(float time, bool enabled);
-    // Called right after each window is rendered.
-    void onPostWindow(Render::CRenderContext& ctx, PHLMONITOR monitor, float time);
+    // Render hooks: the garland goes right above the last tiled window, below popups and floating ones.
+    void onPreWindows();
+    void onPostWindow(Render::CRenderContext& ctx, PHLMONITOR monitor);
+    void onPostWindows(Render::CRenderContext& ctx, PHLMONITOR monitor);
 }

@@ -2,14 +2,16 @@
 #include "garland_geom.hpp"
 
 #include <array>
-#include <chrono>
+#include <unordered_map>
 
 #include <GLES3/gl32.h>
 
 #include <hyprland/src/config/values/types/BoolValue.hpp>
+#include <hyprland/src/config/values/types/ColorValue.hpp>
 #include <hyprland/src/config/values/types/FloatValue.hpp>
 #include <hyprland/src/config/values/types/IntValue.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
+#include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
@@ -18,86 +20,84 @@
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/WindowRenderPresentation.hpp>
 #include <hyprland/src/render/pass/PassElement.hpp>
+#include <hyprland/src/state/MonitorState.hpp>
 
 using Render::GL::g_pHyprOpenGL;
 
 namespace {
 
     struct {
-        SP<Config::Values::CBoolValue>  enabled;
-        SP<Config::Values::CFloatValue> slack, density, glow;
+        SP<Config::Values::CBoolValue>  enabled, borders, focus;
+        SP<Config::Values::CColorValue> focusColor;
+        SP<Config::Values::CFloatValue> glow;
         SP<Config::Values::CIntValue>   wire, seed, fps;
     } g_cfg;
 
+    // The garland of one workspace.
+    struct SGarland {
+        PHLMONITORREF                monitor;
+        std::vector<PHLWINDOWREF>    members;
+        std::vector<Geom::SWindow>   windows; // where they are heading, monitor-local
+        Geom::SPlan                  plan;
+        std::vector<Geom::SPrim>     wire, lights;
+        std::vector<CBox>            covered; // global logical
+        std::array<float, 3>         params{};
+        std::vector<int64_t>         keys; // strands that exist already
+        float                        shown = 0, lastTick = 0, lastLights = -1;
+        Geom::SRect                  focus{}, previousFocus{};
+        float                        focusAt = -10;
+        bool                         drawn   = false; // in the frame being rendered
+        std::vector<const void*>     seen;
+    };
+
     struct {
-        GLuint                   program = 0, vao = 0, vbo = 0;
-        Geom::CDrape             drape;
-        std::vector<Geom::SPrim> prims;
-        std::vector<CBox>        damaged; // what the last frame covered, global logical
-        PHLWINDOWREF             window;
-        CBox                     box; // window box the garland was drawn for
-        std::array<float, 6>     params{};
-        float                    litAt = 0, lastLights = -1, lastPhysics = 0;
-        bool                     moving = false;
+        GLuint                                    program = 0, vao = 0, vbo = 0;
+        std::unordered_map<const void*, SGarland> spaces; // by workspace
+        std::vector<std::pair<PHLWINDOWREF, int>> ids;    // order of opening
+        int                                       nextId = 1;
     } g;
 
-    CBox windowBox(PHLWINDOW w) {
-        const auto pres = w->presentation().renderPresentation();
-        const auto pos  = w->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) + pres.workspaceOffset + pres.floatingOffset;
-        const auto size = w->size(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
-        return CBox{pos.x, pos.y, size.x, size.y};
+    int idOf(PHLWINDOW w) {
+        std::erase_if(g.ids, [](const auto& e) { return e.first.expired(); });
+        for (const auto& [ref, id] : g.ids)
+            if (ref.lock() == w)
+                return id;
+        g.ids.emplace_back(w, g.nextId);
+        return g.nextId++;
     }
 
-    // The garland follows the compositor's borders: no border, no garland.
-    bool eligible(PHLWINDOW w) {
-        return w && w->mapped() && !w->isHidden() && w->presentation().borderSize() > 0 &&
-            Fullscreen::controller()->getFullscreenModes(w).internal != Fullscreen::FSMODE_FULLSCREEN;
+    Vector2D offsetOf(PHLWINDOW w) {
+        return w->presentation().renderPresentation().workspaceOffset;
     }
 
-    // Covering boxes for the given primitives. The compositor redraws every surface once per
-    // damage rect, so a few big boxes are far cheaper than many small ones.
-    std::vector<CBox> cover(const Vector2D& origin, bool lightsOnly) {
-        struct SBounds {
-            float x1 = 1e9F, y1 = 1e9F, x2 = -1e9F, y2 = -1e9F;
-        };
-        std::vector<CBox> out;
-        const auto        grow = [](SBounds& b, const Geom::SPrim& p) {
-            const float r = p.radius + 2;
-            b.x1          = std::min(b.x1, std::min(p.ax, p.bx) - r);
-            b.y1          = std::min(b.y1, std::min(p.ay, p.by) - r);
-            b.x2          = std::max(b.x2, std::max(p.ax, p.bx) + r);
-            b.y2          = std::max(b.y2, std::max(p.ay, p.by) + r);
-        };
-        const auto push = [&](const SBounds& b) {
-            if (b.x2 > b.x1)
-                out.emplace_back(origin.x + b.x1, origin.y + b.y1, b.x2 - b.x1, b.y2 - b.y1);
-        };
+    // With garland_borders the garland follows the compositor's borders: no border, no wire.
+    bool member(PHLWINDOW w, const void* space) {
+        return w && w->mapped() && !w->isHidden() && !w->isFloating() && w->m_workspace.get() == space &&
+            (!g_cfg.borders->value() || w->presentation().borderSize() > 0);
+    }
 
-        if (lightsOnly) { // three boxes: along the top, down the left side, down the right side
-            std::array<SBounds, 3> zones;
-            for (const auto& p : g.prims) {
-                const int kind = static_cast<int>(p.kind);
-                if (kind == Geom::GLOW || kind == Geom::BULB)
-                    grow(zones[p.ay < 90 ? 0 : p.ax < g.box.w / 2 ? 1 : 2], p);
-            }
-            for (const auto& zone : zones)
-                push(zone);
-            return out;
+    // Boxes around a run of primitives. The compositor redraws every surface once per damage
+    // rect, so there are few of them, each long and thin along a gap.
+    void cover(std::vector<CBox>& out, const std::vector<Geom::SPrim>& prims, const Vector2D& origin) {
+        float      x1 = 1e9F, y1 = 1e9F, x2 = -1e9F, y2 = -1e9F;
+        const auto push = [&] {
+            if (x2 > x1)
+                out.emplace_back(origin.x + x1, origin.y + y1, x2 - x1, y2 - y1);
+            x1 = y1 = 1e9F;
+            x2 = y2 = -1e9F;
+        };
+        for (const auto& p : prims) {
+            const float r  = p.radius + 2;
+            const float nx1 = std::min(x1, std::min(p.ax, p.bx) - r), ny1 = std::min(y1, std::min(p.ay, p.by) - r);
+            const float nx2 = std::max(x2, std::max(p.ax, p.bx) + r), ny2 = std::max(y2, std::max(p.ay, p.by) + r);
+            if (nx2 - nx1 > 110 && ny2 - ny1 > 110)
+                push();
+            x1 = std::min(x1, std::min(p.ax, p.bx) - r);
+            y1 = std::min(y1, std::min(p.ay, p.by) - r);
+            x2 = std::max(x2, std::max(p.ax, p.bx) + r);
+            y2 = std::max(y2, std::max(p.ay, p.by) + r);
         }
-
-        // The wire itself moved: follow it closely, this only happens while it swings.
-        SBounds run;
-        int     n = 0;
-        for (const auto& p : g.prims) {
-            grow(run, p);
-            if (++n == 24) {
-                push(run);
-                run = {};
-                n   = 0;
-            }
-        }
-        push(run);
-        return out;
+        push();
     }
 
     void damage(const std::vector<CBox>& boxes) {
@@ -105,12 +105,24 @@ namespace {
             g_pHyprRenderer->damageBox(box);
     }
 
-    void drop() {
-        damage(g.damaged);
-        g.damaged.clear();
-        g.prims.clear();
-        g.window.reset();
-        g.moving = false;
+    void drop(SGarland& s) {
+        damage(s.covered);
+        s.covered.clear();
+        s.wire.clear();
+        s.lights.clear();
+        s.members.clear();
+        s.windows.clear();
+        s.keys.clear();
+        s.plan  = {};
+        s.shown = 0;
+    }
+
+    float touches(const Geom::SRect& w, float half, float x, float y) {
+        if (w.w <= 0)
+            return 0;
+        const float dx = std::max({w.x - half - x, 0.F, x - (w.x + w.w + half)});
+        const float dy = std::max({w.y - half - y, 0.F, y - (w.y + w.h + half)});
+        return std::clamp(1.F - (std::hypot(dx, dy) - 3.F) / 24.F, 0.F, 1.F);
     }
 
     void pointAttributes(size_t first) {
@@ -123,16 +135,24 @@ namespace {
 
     class CGarlandPassElement : public IPassElement {
       public:
+        CGarlandPassElement(const void* space) : m_space(space) {}
+
         std::vector<UP<IPassElement>> draw(Render::CRenderContext& ctx) override {
             const auto mon = ctx.m_data.pMonitor.lock();
-            const auto win = g.window.lock();
-            if (!mon || !win || g.prims.empty())
+            const auto it  = g.spaces.find(m_space);
+            if (!mon || it == g.spaces.end())
                 return {};
+            const auto& s = it->second;
 
-            const auto  live   = windowBox(win);
-            const float scale  = mon->m_scale;
-            const float ox     = (live.x - mon->m_position.x) * scale;
-            const float oy     = (live.y - mon->m_position.y) * scale;
+            // the workspace may be sliding
+            Vector2D slide;
+            for (const auto& ref : s.members)
+                if (const auto w = ref.lock()) {
+                    slide = offsetOf(w);
+                    break;
+                }
+            const float scale = mon->m_scale;
+            const float ox = slide.x * scale, oy = slide.y * scale;
 
             // Same rule as the snow: translucent pixels may only be drawn inside damage.
             static std::vector<Geom::SPrim> instances;
@@ -146,12 +166,13 @@ namespace {
 
             for (const auto& rect : ctx.m_data.damage.getRects()) {
                 const size_t first = instances.size();
-                for (const auto& p : g.prims) {
-                    const float r = p.radius + 1;
-                    if (ox + (std::max(p.ax, p.bx) + r) * scale > rect.x1 && ox + (std::min(p.ax, p.bx) - r) * scale < rect.x2 &&
-                        oy + (std::max(p.ay, p.by) + r) * scale > rect.y1 && oy + (std::min(p.ay, p.by) - r) * scale < rect.y2)
-                        instances.push_back(p);
-                }
+                for (const auto* list : {&s.wire, &s.lights})
+                    for (const auto& p : *list) {
+                        const float r = p.radius + 1;
+                        if (ox + (std::max(p.ax, p.bx) + r) * scale > rect.x1 && ox + (std::min(p.ax, p.bx) - r) * scale < rect.x2 &&
+                            oy + (std::max(p.ay, p.by) + r) * scale > rect.y1 && oy + (std::min(p.ay, p.by) - r) * scale < rect.y2)
+                            instances.push_back(p);
+                    }
                 if (instances.size() > first)
                     batches.push_back({rect, first, instances.size() - first});
             }
@@ -203,7 +224,115 @@ namespace {
                 return std::nullopt;
             return CBox{{}, mon->m_size};
         }
+
+      private:
+        const void* m_space;
     };
+
+    void add(Render::CRenderContext& ctx, const void* space, SGarland& s) {
+        s.drawn = true;
+        ctx.m_pass.add(makeUnique<CGarlandPassElement>(space));
+    }
+
+    // Returns the wanted delay until the next tick, ms.
+    int tickMonitor(PHLMONITOR mon, float time) {
+        const void* space = mon->m_activeWorkspace.get();
+        if (!space || Fullscreen::controller()->hasFullscreen(mon))
+            return 250;
+
+        std::vector<std::pair<int, PHLWINDOW>> found;
+        for (const auto& w : Desktop::windowState()->windows())
+            if (member(w, space))
+                found.emplace_back(idOf(w), w);
+        std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        auto& s   = g.spaces[space];
+        s.monitor = mon;
+        if (found.empty()) {
+            if (!s.covered.empty())
+                drop(s);
+            return 250;
+        }
+
+        std::vector<Geom::SWindow> windows;
+        s.members.clear();
+        for (const auto& [id, w] : found) {
+            const auto pos  = w->position(Desktop::View::IGeometric::GEOMETRIC_GOAL) - mon->m_position;
+            const auto size = w->size(Desktop::View::IGeometric::GEOMETRIC_GOAL);
+            windows.push_back({{static_cast<float>(pos.x), static_cast<float>(pos.y), static_cast<float>(size.x), static_cast<float>(size.y)}, id});
+            s.members.emplace_back(w);
+        }
+
+        const std::array<float, 3> params{static_cast<float>(g_cfg.wire->value()), static_cast<float>(g_cfg.seed->value()), g_cfg.glow->value()};
+        const bool                 moved = windows.size() != s.windows.size() ||
+            !std::equal(windows.begin(), windows.end(), s.windows.begin(), [](const Geom::SWindow& a, const Geom::SWindow& b) {
+                return a.id == b.id && std::abs(a.r.x - b.r.x) < 1 && std::abs(a.r.y - b.r.y) < 1 && std::abs(a.r.w - b.r.w) < 1 && std::abs(a.r.h - b.r.h) < 1;
+            });
+        const bool rebuild = moved || params != s.params;
+
+        if (rebuild) {
+            s.windows = windows;
+            s.params  = params;
+            s.plan    = Geom::CPlanter(s.windows, mon->m_size.x, mon->m_size.y, g_cfg.seed->value()).plant();
+            // the wire that was already there stays lit, new branches grow out of it
+            std::vector<int64_t> keys;
+            for (const auto& st : s.plan.strands) {
+                if (std::find(s.keys.begin(), s.keys.end(), st.key) == s.keys.end())
+                    s.shown = std::min(s.shown, st.s0);
+                keys.push_back(st.key);
+            }
+            s.keys = std::move(keys);
+        }
+
+        const float dt      = std::clamp(time - s.lastTick, 0.F, 0.1F);
+        s.lastTick          = time;
+        const bool growing  = s.shown < s.plan.total;
+        if (growing)
+            s.shown = std::min(s.plan.total, s.shown + std::max(420.F, (s.plan.total - s.shown) * 1.6F) * dt);
+
+        const auto  active = Desktop::focusState()->window();
+        Geom::SRect focus{};
+        if (g_cfg.focus->value())
+            for (size_t i = 0; i < found.size(); ++i)
+                if (found[i].second == active)
+                    focus = windows[i].r;
+        // focus may sit on another monitor or a floating window: then nothing here is tinted
+        if (std::abs(focus.x - s.focus.x) > 0.5F || std::abs(focus.y - s.focus.y) > 0.5F || std::abs(focus.w - s.focus.w) > 0.5F || std::abs(focus.h - s.focus.h) > 0.5F) {
+            s.previousFocus = s.focus;
+            s.focus         = focus;
+            s.focusAt       = time;
+        }
+        const float fade   = std::clamp((time - s.focusAt) / 0.35F, 0.F, 1.F);
+        const bool  fading = fade < 1;
+
+        const float fps     = growing || fading ? 30.F : static_cast<float>(g_cfg.fps->value());
+        const bool  reshape = rebuild || growing;
+
+        if (reshape || time - s.lastLights >= 1.F / fps - 0.004F) {
+            s.lastLights = time;
+            const auto  argb  = static_cast<unsigned>(g_cfg.focusColor->value());
+            const float half  = s.plan.half;
+            Geom::emitLights(s.lights, s.plan, time, s.shown, g_cfg.glow->value(), g_cfg.wire->value(), Geom::hex(argb), [&](float x, float y) {
+                const float now = touches(s.focus, half, x, y);
+                return fading ? touches(s.previousFocus, half, x, y) * (1 - fade) + now * fade : now;
+            });
+            const Vector2D origin = mon->m_position + offsetOf(found.front().second);
+            if (reshape) { // the wire is rebuilt only when it changes
+                damage(s.covered);
+                Geom::emitWire(s.wire, s.plan, s.windows, s.shown, g_cfg.wire->value());
+                s.covered.clear();
+                cover(s.covered, s.wire, origin);
+                cover(s.covered, s.lights, origin);
+                damage(s.covered);
+            } else {
+                static std::vector<CBox> boxes;
+                boxes.clear();
+                cover(boxes, s.lights, origin);
+                damage(boxes);
+            }
+        }
+        return static_cast<int>(1000.F / fps);
+    }
 }
 
 namespace Garland {
@@ -211,12 +340,13 @@ namespace Garland {
     void initConfig(HANDLE handle) {
         using namespace Config::Values;
         const auto add = [handle](SP<IValue> v) { HyprlandAPI::addConfigValueV2(handle, v); };
-        add(g_cfg.enabled = makeShared<CBoolValue>("plugin:xmas:garland", "garland on the focused window", true));
-        add(g_cfg.slack = makeShared<CFloatValue>("plugin:xmas:garland_slack", "wire slack", 0.5F, SFloatValueOptions{.min = 0.F, .max = 1.F}));
-        add(g_cfg.density = makeShared<CFloatValue>("plugin:xmas:garland_density", "light density", 1.F, SFloatValueOptions{.min = 0.5F, .max = 1.8F}));
+        add(g_cfg.enabled = makeShared<CBoolValue>("plugin:xmas:garland", "one garland over the tiled windows", true));
+        add(g_cfg.borders = makeShared<CBoolValue>("plugin:xmas:garland_borders", "only around windows that have borders", true));
+        add(g_cfg.focus = makeShared<CBoolValue>("plugin:xmas:garland_focus", "tint the lights touching the focused window", true));
+        add(g_cfg.focusColor = makeShared<CColorValue>("plugin:xmas:garland_focus_color", "tint of the focused window", 0xFF7FC8FF));
         add(g_cfg.glow = makeShared<CFloatValue>("plugin:xmas:garland_glow", "halo strength", 0.55F, SFloatValueOptions{.min = 0.F, .max = 1.F}));
         add(g_cfg.wire = makeShared<CIntValue>("plugin:xmas:garland_wire", "0 copper, 1 dark green", 0, SIntValueOptions{.min = 0, .max = 1}));
-        add(g_cfg.seed = makeShared<CIntValue>("plugin:xmas:garland_seed", "rehang variant", 3, SIntValueOptions{.min = 0, .max = 9999}));
+        add(g_cfg.seed = makeShared<CIntValue>("plugin:xmas:garland_seed", "rehang variant", 4, SIntValueOptions{.min = 0, .max = 9999}));
         add(g_cfg.fps = makeShared<CIntValue>("plugin:xmas:garland_fps", "light animation rate", 15, SIntValueOptions{.min = 5, .max = 60}));
     }
 
@@ -238,66 +368,57 @@ namespace Garland {
         glDeleteProgram(g.program);
         glDeleteVertexArrays(1, &g.vao);
         glDeleteBuffers(1, &g.vbo);
+        g.spaces.clear();
+        g.ids.clear();
     }
 
     int tick(float time, bool enabled) {
-        const auto win = Desktop::focusState()->window();
-        if (!enabled || !g_cfg.enabled->value() || !eligible(win)) {
-            if (!g.damaged.empty())
-                drop();
+        if (!enabled || !g_cfg.enabled->value()) {
+            for (auto& [space, s] : g.spaces)
+                if (!s.covered.empty())
+                    drop(s);
             return 250;
         }
-
-        const auto                 box = windowBox(win);
-        const std::array<float, 6> params{g_cfg.slack->value(), g_cfg.density->value(), g_cfg.glow->value(),
-                                          static_cast<float>(g_cfg.wire->value()), static_cast<float>(g_cfg.seed->value()), 1.F};
-
-        const bool focusChanged = g.window.lock() != win;
-        const bool resized      = std::abs(box.w - g.box.w) > 0.5 || std::abs(box.h - g.box.h) > 0.5;
-        const bool moved        = std::abs(box.x - g.box.x) > 0.5 || std::abs(box.y - g.box.y) > 0.5;
-        const bool rebuild      = focusChanged || resized || params != g.params;
-
-        if (rebuild) {
-            const Geom::SParams p{static_cast<float>(box.w), static_cast<float>(box.h), params[0], params[1], params[2],
-                                  static_cast<int>(params[3]), static_cast<int>(params[4])};
-            g.drape.build(p, focusChanged);
-            if (focusChanged) {
-                g.litAt  = time;
-                g.moving = true;
-            }
-            g.lastPhysics = time;
-        }
-        g.window = win;
-        g.box    = box;
-        g.params = params;
-
-        if (g.moving && time - g.lastPhysics >= 1.F / 30.F) {
-            g.lastPhysics = time;
-            g.moving      = g.drape.step() > 0.08F;
-        }
-
-        const bool  igniting = time - g.litAt < g.drape.igniteSeconds();
-        const float fps      = g.moving || igniting ? 30.F : static_cast<float>(g_cfg.fps->value());
-        const bool  shifted  = rebuild || moved || g.moving;
-
-        if (shifted || time - g.lastLights >= 1.F / fps - 0.004F) {
-            g.lastLights = time;
-            g.drape.emit(g.prims, time, time - g.litAt);
-            const Vector2D origin{box.x, box.y};
-            if (shifted) {
-                damage(g.damaged);
-                g.damaged = cover(origin, false);
-                damage(g.damaged);
-            } else
-                damage(cover(origin, true)); // the wire is still, only the lights change
-        }
-        return static_cast<int>(1000.F / fps);
+        int ms = 250;
+        for (const auto& mon : State::monitorState()->monitors())
+            ms = std::min(ms, tickMonitor(mon, time));
+        return ms;
     }
 
-    void onPostWindow(Render::CRenderContext& ctx, PHLMONITOR monitor, float time) {
-        const auto win = g.window.lock();
-        if (!monitor || !win || g.prims.empty() || ctx.m_data.currentWindow.lock() != win || !eligible(win))
+    void onPreWindows() {
+        for (auto& [space, s] : g.spaces) {
+            s.drawn = false;
+            s.seen.clear();
+        }
+    }
+
+    void onPostWindow(Render::CRenderContext& ctx, PHLMONITOR monitor) {
+        const auto w = ctx.m_data.currentWindow.lock();
+        if (!monitor || !w || Fullscreen::controller()->hasFullscreen(monitor))
             return;
-        ctx.m_pass.add(makeUnique<CGarlandPassElement>());
+        const auto it = g.spaces.find(w->m_workspace.get());
+        if (it == g.spaces.end())
+            return;
+        auto& s = it->second;
+        if (s.drawn || s.wire.empty() || s.monitor.lock() != monitor)
+            return;
+        const auto is = [&](const PHLWINDOWREF& ref) { return ref.lock() == w; };
+        if (std::none_of(s.members.begin(), s.members.end(), is) || std::find(s.seen.begin(), s.seen.end(), w.get()) != s.seen.end())
+            return;
+        s.seen.push_back(w.get());
+        if (s.seen.size() >= s.members.size())
+            add(ctx, it->first, s);
+    }
+
+    // A member that was not rendered this frame must not take the whole garland with it.
+    void onPostWindows(Render::CRenderContext& ctx, PHLMONITOR monitor) {
+        if (!monitor)
+            return;
+        const auto it = g.spaces.find(monitor->m_activeWorkspace.get());
+        if (it == g.spaces.end())
+            return;
+        auto& s = it->second;
+        if (!s.drawn && !s.wire.empty() && !s.seen.empty() && !Fullscreen::controller()->hasFullscreen(monitor))
+            add(ctx, it->first, s);
     }
 }
