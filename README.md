@@ -35,7 +35,7 @@ hyprctl plugin unload "$PWD/xmas.so"
 | `garland_glow` | 0.55 | 0–1 |
 | `garland_wire` | 0 | 0 copper, 1 green |
 | `garland_seed` | 4 | rehang variant |
-| `garland_fps` | 15 | 5–60 |
+| `garland_fps` | 10 | 5–60 |
 
 ```lua
 hl.config({ plugin = { xmas = { density = 0.6, garland_borders = false, garland_focus_color = "rgb(ff6a6a)" } } })
