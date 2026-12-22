@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
 #include <random>
@@ -40,7 +39,7 @@ namespace {
     struct {
         SP<Config::Values::CBoolValue>  enabled, snow, pauseFullscreen, fullRedraw;
         SP<Config::Values::CFloatValue> density, size, speed, wind, cursorWind, cursorPush;
-        SP<Config::Values::CIntValue>   fps, idleTimeout;
+        SP<Config::Values::CIntValue>   fps;
     } g_cfg;
 
     // What the GPU gets per flake, in monitor pixels.
@@ -63,10 +62,6 @@ namespace {
         std::chrono::steady_clock::time_point start, last;
         float                                 windSpeed = 0.F, gust = 0.F;
         double                                lastCursorX = 0;
-        std::chrono::steady_clock::time_point lastInput;
-        float                                 snowClock = 0.F; // stands still while the snow does
-        bool                                  resting = false;
-        std::array<CHyprSignalListener, 4>    input;
         SP<CEventLoopTimer>                   timer;
         CHyprSignalListener                   stage;
         SP<IPC::Socket1::SCommand>            command;
@@ -333,49 +328,26 @@ namespace {
             g_pHyprRenderer->damageMonitor(mon);
     }
 
-    // 1 while someone is around, easing to 0 over three seconds after the idle timeout.
-    float liveliness(std::chrono::steady_clock::time_point now) {
-        const auto timeout = static_cast<float>(g_cfg.idleTimeout->value());
-        if (timeout <= 0)
-            return 1.F;
-        const float idle = std::chrono::duration<float>(now - g_state.lastInput).count();
-        return std::clamp((timeout + 3.F - idle) / 3.F, 0.F, 1.F);
-    }
-
-    void onInput() {
-        g_state.lastInput = std::chrono::steady_clock::now();
-        if (g_state.resting && g_state.timer) {
-            g_state.resting = false;
-            g_state.timer->updateTimeout(std::chrono::milliseconds(1));
-        }
-    }
-
     void onTick(SP<CEventLoopTimer> self, void*) {
         const auto  now  = std::chrono::steady_clock::now();
         const float time = std::chrono::duration<float>(now - g_state.start).count();
         const int   snowStep = 1000 / static_cast<int>(g_cfg.fps->value());
 
-        const float pace = liveliness(now);
-        g_state.resting  = pace <= 0.F;
-        const bool snowing = active() && !g_state.resting;
-
-        if (snowing) {
+        if (active()) {
             const float dt = std::chrono::duration<float>(now - g_state.last).count();
             // The timer may run faster for the garland; snow keeps its own rate.
             if (dt * 1000 >= snowStep - 4) {
                 g_state.last = now;
-                const float step = std::min(dt, 0.1F) * pace;
-                stepWind(step);
-                g_state.snowClock += step;
+                stepWind(std::min(dt, 0.1F));
                 for (const auto& mon : State::monitorState()->monitors()) {
                     if (visibleOn(mon))
-                        stepFlakes(mon, step, g_state.snowClock);
+                        stepFlakes(mon, std::min(dt, 0.1F), time);
                 }
             }
         }
 
-        const int garlandStep = Garland::tick(time, master(), !g_state.resting);
-        const int ms          = std::min(snowing ? snowStep : 250, garlandStep);
+        const int garlandStep = Garland::tick(time, master());
+        const int ms          = std::min(active() ? snowStep : 250, garlandStep);
         self->updateTimeout(std::chrono::milliseconds(ms));
     }
 
@@ -399,7 +371,6 @@ namespace {
         addValue(g_cfg.snow = makeShared<CBoolValue>("plugin:xmas:snow", "falling snow", true));
         addValue(g_cfg.pauseFullscreen = makeShared<CBoolValue>("plugin:xmas:pause_fullscreen", "hide under fullscreen windows", true));
         addValue(g_cfg.fullRedraw = makeShared<CBoolValue>("plugin:xmas:full_redraw", "redraw the whole screen: less CPU, more GPU", true));
-        addValue(g_cfg.idleTimeout = makeShared<CIntValue>("plugin:xmas:idle_timeout", "seconds without input before the animation stops, 0 never", 60, SIntValueOptions{.min = 0, .max = 3600}));
         addValue(g_cfg.density = makeShared<CFloatValue>("plugin:xmas:density", "snow density", 0.45F, SFloatValueOptions{.min = 0.F, .max = 1.F}));
         addValue(g_cfg.size = makeShared<CFloatValue>("plugin:xmas:size", "flake size", 1.F, SFloatValueOptions{.min = 0.3F, .max = 3.F}));
         addValue(g_cfg.speed = makeShared<CFloatValue>("plugin:xmas:speed", "fall speed", 1.F, SFloatValueOptions{.min = 0.F, .max = 4.F}));
@@ -426,13 +397,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     Garland::initConfig(handle);
     initGL();
 
-    g_state.start = g_state.last = g_state.lastInput = std::chrono::steady_clock::now();
-
-    auto& input      = Event::bus()->m_events.input;
-    g_state.input[0] = input.mouse.move.listen([](Vector2D, Event::SCallbackInfo&) { onInput(); });
-    g_state.input[1] = input.mouse.button.listen([](IPointer::SButtonEvent, Event::SCallbackInfo&) { onInput(); });
-    g_state.input[2] = input.mouse.axis.listen([](IPointer::SAxisEvent, Event::SCallbackInfo&) { onInput(); });
-    g_state.input[3] = input.keyboard.key.listen([](const IKeyboard::SKeyEvent&, Event::SCallbackInfo&) { onInput(); });
+    g_state.start = g_state.last = std::chrono::steady_clock::now();
     g_state.lastCursorX          = g_pInputManager->getMouseCoordsInternal().x;
 
     g_state.stage = Event::bus()->m_events.render.stage.listen([](Event::SRenderStageEvent event) {
@@ -468,8 +433,6 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 
 APICALL EXPORT void PLUGIN_EXIT() {
     g_state.stage.reset();
-    for (auto& listener : g_state.input)
-        listener.reset();
     g_pEventLoopManager->removeTimer(g_state.timer);
     g_state.timer.reset();
     HyprlandAPI::unregisterHyprCtlCommand(g_handle, g_state.command);

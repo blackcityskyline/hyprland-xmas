@@ -9,7 +9,7 @@ namespace Garland {
     void exitGL();
 
     // Advance animation and damage what changed. Returns ms until the next tick is wanted.
-    int  tick(float time, bool enabled, bool awake);
+    int  tick(float time, bool enabled);
     // Called right after each window is rendered.
     void onPostWindow(Render::CRenderContext& ctx, PHLMONITOR monitor, float time);
 }

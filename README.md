@@ -21,7 +21,6 @@ hyprctl plugin unload "$PWD/xmas.so"
 | `snow` | true | |
 | `pause_fullscreen` | true | |
 | `full_redraw` | true | less CPU, more GPU; false redraws only around flakes |
-| `idle_timeout` | 60 s | stop animating without input, 0 never |
 | `density` | 0.45 | 0–1 |
 | `size` | 1.0 | 0.3–3 |
 | `speed` | 1.0 | 0–4 |

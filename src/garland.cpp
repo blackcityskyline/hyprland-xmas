@@ -54,31 +54,49 @@ namespace {
             Fullscreen::controller()->getFullscreenModes(w).internal != Fullscreen::FSMODE_FULLSCREEN;
     }
 
-    // Covering boxes for runs of primitives, so damage hugs the wire instead of the window.
+    // Covering boxes for the given primitives. The compositor redraws every surface once per
+    // damage rect, so a few big boxes are far cheaper than many small ones.
     std::vector<CBox> cover(const Vector2D& origin, bool lightsOnly) {
-        std::vector<CBox> out;
-        float             x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-        int               n    = 0;
-        const auto        push = [&] {
-            if (n)
-                out.emplace_back(origin.x + x1, origin.y + y1, x2 - x1, y2 - y1);
-            n = 0;
+        struct SBounds {
+            float x1 = 1e9F, y1 = 1e9F, x2 = -1e9F, y2 = -1e9F;
         };
-        for (const auto& p : g.prims) {
-            const bool glow = static_cast<int>(p.kind) == Geom::GLOW;
-            if (lightsOnly && !glow && static_cast<int>(p.kind) != Geom::BULB)
-                continue;
+        std::vector<CBox> out;
+        const auto        grow = [](SBounds& b, const Geom::SPrim& p) {
             const float r = p.radius + 2;
-            const float a = std::min(p.ax, p.bx) - r, b = std::min(p.ay, p.by) - r;
-            const float c = std::max(p.ax, p.bx) + r, d = std::max(p.ay, p.by) + r;
-            x1 = n ? std::min(x1, a) : a;
-            y1 = n ? std::min(y1, b) : b;
-            x2 = n ? std::max(x2, c) : c;
-            y2 = n ? std::max(y2, d) : d;
-            if (++n >= (lightsOnly ? 2 : 12)) // lights: one halo plus its glass
-                push();
+            b.x1          = std::min(b.x1, std::min(p.ax, p.bx) - r);
+            b.y1          = std::min(b.y1, std::min(p.ay, p.by) - r);
+            b.x2          = std::max(b.x2, std::max(p.ax, p.bx) + r);
+            b.y2          = std::max(b.y2, std::max(p.ay, p.by) + r);
+        };
+        const auto push = [&](const SBounds& b) {
+            if (b.x2 > b.x1)
+                out.emplace_back(origin.x + b.x1, origin.y + b.y1, b.x2 - b.x1, b.y2 - b.y1);
+        };
+
+        if (lightsOnly) { // three boxes: along the top, down the left side, down the right side
+            std::array<SBounds, 3> zones;
+            for (const auto& p : g.prims) {
+                const int kind = static_cast<int>(p.kind);
+                if (kind == Geom::GLOW || kind == Geom::BULB)
+                    grow(zones[p.ay < 90 ? 0 : p.ax < g.box.w / 2 ? 1 : 2], p);
+            }
+            for (const auto& zone : zones)
+                push(zone);
+            return out;
         }
-        push();
+
+        // The wire itself moved: follow it closely, this only happens while it swings.
+        SBounds run;
+        int     n = 0;
+        for (const auto& p : g.prims) {
+            grow(run, p);
+            if (++n == 24) {
+                push(run);
+                run = {};
+                n   = 0;
+            }
+        }
+        push(run);
         return out;
     }
 
@@ -222,7 +240,7 @@ namespace Garland {
         glDeleteBuffers(1, &g.vbo);
     }
 
-    int tick(float time, bool enabled, bool awake) {
+    int tick(float time, bool enabled) {
         const auto win = Desktop::focusState()->window();
         if (!enabled || !g_cfg.enabled->value() || !eligible(win)) {
             if (!g.damaged.empty())
@@ -261,10 +279,6 @@ namespace Garland {
         const bool  igniting = time - g.litAt < g.drape.igniteSeconds();
         const float fps      = g.moving || igniting ? 30.F : static_cast<float>(g_cfg.fps->value());
         const bool  shifted  = rebuild || moved || g.moving;
-
-        // Nobody around and nothing changed: leave the last frame on screen.
-        if (!awake && !shifted && !igniting)
-            return 250;
 
         if (shifted || time - g.lastLights >= 1.F / fps - 0.004F) {
             g.lastLights = time;
