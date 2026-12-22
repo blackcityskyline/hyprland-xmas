@@ -222,7 +222,7 @@ namespace Garland {
         glDeleteBuffers(1, &g.vbo);
     }
 
-    int tick(float time, bool enabled) {
+    int tick(float time, bool enabled, bool awake) {
         const auto win = Desktop::focusState()->window();
         if (!enabled || !g_cfg.enabled->value() || !eligible(win)) {
             if (!g.damaged.empty())
@@ -261,6 +261,10 @@ namespace Garland {
         const bool  igniting = time - g.litAt < g.drape.igniteSeconds();
         const float fps      = g.moving || igniting ? 30.F : static_cast<float>(g_cfg.fps->value());
         const bool  shifted  = rebuild || moved || g.moving;
+
+        // Nobody around and nothing changed: leave the last frame on screen.
+        if (!awake && !shifted && !igniting)
+            return 250;
 
         if (shifted || time - g.lastLights >= 1.F / fps - 0.004F) {
             g.lastLights = time;
