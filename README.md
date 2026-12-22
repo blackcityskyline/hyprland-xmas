@@ -1,6 +1,6 @@
 # hyprland-xmas
 
-New Year effects plugin for Hyprland 0.57 (C++ and OpenGL). Current stage: falling snow with parallax and cursor wind.
+New Year effects plugin for Hyprland 0.57 (C++ and OpenGL). Current stage: falling snow with parallax and cursor wind, and a garland hung on the focused window.
 
 ## Try it
 
@@ -27,6 +27,13 @@ hyprctl plugin unload "$PWD/xmas.so"
 | `cursor_wind` | 1.0 | 0–10 |
 | `cursor_push` | 90 px | 0–400 |
 | `fps` | 30 | 10–240 |
+| `garland` | true | needs window borders enabled |
+| `garland_slack` | 0.5 | 0–1 |
+| `garland_density` | 1.0 | 0.5–1.8 |
+| `garland_glow` | 0.55 | 0–1 |
+| `garland_wire` | 0 | 0 copper, 1 green |
+| `garland_seed` | 3 | rehang variant |
+| `garland_fps` | 15 | 5–60 |
 
 ```lua
 hl.config({ plugin = { xmas = { density = 0.6, wind = 30 } } })

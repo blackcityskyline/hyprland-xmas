@@ -24,6 +24,8 @@
 #include <hyprland/src/render/pass/PassElement.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
 
+#include "garland.hpp"
+
 extern "C" {
 #include <lua.h>
 }
@@ -73,13 +75,25 @@ namespace {
 #include "flake.frag"
         ;
 
+    const char* PRIM_VERT =
+#include "prim.vert"
+        ;
+
+    const char* PRIM_FRAG =
+#include "prim.frag"
+        ;
+
     float random01() {
         static std::mt19937 rng{std::random_device{}()};
         return std::uniform_real_distribution<float>{0.F, 1.F}(rng);
     }
 
+    bool master() {
+        return !g_state.hidden && g_cfg.enabled->value();
+    }
+
     bool active() {
-        return !g_state.hidden && g_cfg.enabled->value() && g_cfg.snow->value();
+        return master() && g_cfg.snow->value();
     }
 
     bool visibleOn(PHLMONITOR mon) {
@@ -101,20 +115,26 @@ namespace {
         return s;
     }
 
-    void initGL() {
-        g_pHyprOpenGL->makeEGLCurrent();
-        const GLuint vs = compile(GL_VERTEX_SHADER, VERT);
-        const GLuint fs = compile(GL_FRAGMENT_SHADER, FRAG);
-        g_state.program = glCreateProgram();
-        glAttachShader(g_state.program, vs);
-        glAttachShader(g_state.program, fs);
-        glLinkProgram(g_state.program);
+    GLuint link(const char* vertex, const char* fragment) {
+        const GLuint vs      = compile(GL_VERTEX_SHADER, vertex);
+        const GLuint fs      = compile(GL_FRAGMENT_SHADER, fragment);
+        const GLuint program = glCreateProgram();
+        glAttachShader(program, vs);
+        glAttachShader(program, fs);
+        glLinkProgram(program);
         glDeleteShader(vs);
         glDeleteShader(fs);
         GLint ok = 0;
-        glGetProgramiv(g_state.program, GL_LINK_STATUS, &ok);
+        glGetProgramiv(program, GL_LINK_STATUS, &ok);
         if (!ok)
             throw std::runtime_error("[xmas] shader link failed");
+        return program;
+    }
+
+    void initGL() {
+        g_pHyprOpenGL->makeEGLCurrent();
+        g_state.program = link(VERT, FRAG);
+        Garland::initGL(link(PRIM_VERT, PRIM_FRAG));
         GLint prevVao = 0, prevBuffer = 0;
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
         glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
@@ -300,19 +320,25 @@ namespace {
     }
 
     void onTick(SP<CEventLoopTimer> self, void*) {
+        const auto  now  = std::chrono::steady_clock::now();
+        const float time = std::chrono::duration<float>(now - g_state.start).count();
+        const int   snowStep = 1000 / static_cast<int>(g_cfg.fps->value());
+
         if (active()) {
-            const auto  now  = std::chrono::steady_clock::now();
-            const float dt   = std::min(std::chrono::duration<float>(now - g_state.last).count(), 0.1F);
-            const float time = std::chrono::duration<float>(now - g_state.start).count();
-            g_state.last     = now;
-            stepWind(dt);
-            for (const auto& mon : State::monitorState()->monitors()) {
-                if (visibleOn(mon))
-                    stepFlakes(mon, dt, time);
+            const float dt = std::chrono::duration<float>(now - g_state.last).count();
+            // The timer may run faster for the garland; snow keeps its own rate.
+            if (dt * 1000 >= snowStep - 4) {
+                g_state.last = now;
+                stepWind(std::min(dt, 0.1F));
+                for (const auto& mon : State::monitorState()->monitors()) {
+                    if (visibleOn(mon))
+                        stepFlakes(mon, std::min(dt, 0.1F), time);
+                }
             }
         }
-        // Idle slowly while hidden, so config changes are still picked up.
-        const int ms = active() ? 1000 / static_cast<int>(g_cfg.fps->value()) : 500;
+
+        const int garlandStep = Garland::tick(time, master());
+        const int ms          = std::min(active() ? snowStep : 250, garlandStep);
         self->updateTimeout(std::chrono::milliseconds(ms));
     }
 
@@ -358,13 +384,20 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     }
 
     initConfig();
+    Garland::initConfig(handle);
     initGL();
 
     g_state.start = g_state.last = std::chrono::steady_clock::now();
     g_state.lastCursorX          = g_pInputManager->getMouseCoordsInternal().x;
 
     g_state.stage = Event::bus()->m_events.render.stage.listen([](Event::SRenderStageEvent event) {
-        if (event.stage != RENDER_POST_WINDOWS || !event.context || !event.monitor || !visibleOn(event.monitor))
+        if (!event.context || !event.monitor)
+            return;
+        if (event.stage == RENDER_POST_WINDOW && master()) {
+            const float time = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_state.start).count();
+            Garland::onPostWindow(event.context->get(), event.monitor, time);
+        }
+        if (event.stage != RENDER_POST_WINDOWS || !visibleOn(event.monitor))
             return;
         event.context->get().m_pass.add(makeUnique<CSnowPassElement>());
     });
@@ -385,7 +418,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                                                           });
     HyprlandAPI::addLuaFunction(handle, "xmas", "toggle", luaToggle);
 
-    return {"xmas", "New Year effects", "blackcityskyline", "0.1"};
+    return {"xmas", "New Year effects", "blackcityskyline", "0.2"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
@@ -395,6 +428,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
     HyprlandAPI::unregisterHyprCtlCommand(g_handle, g_state.command);
 
     g_pHyprOpenGL->makeEGLCurrent();
+    Garland::exitGL();
     glDeleteProgram(g_state.program);
     glDeleteVertexArrays(1, &g_state.vao);
     glDeleteBuffers(1, &g_state.vbo);
