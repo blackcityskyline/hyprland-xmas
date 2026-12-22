@@ -26,7 +26,7 @@ hyprctl plugin unload "$PWD/xmas.so"
 | `wind` | 12 px/s | -300–300 |
 | `cursor_wind` | 1.0 | 0–10 |
 | `cursor_push` | 90 px | 0–400 |
-| `fps` | 60 | 10–240 |
+| `fps` | 30 | 10–240 |
 
 ```lua
 hl.config({ plugin = { xmas = { density = 0.6, wind = 30 } } })

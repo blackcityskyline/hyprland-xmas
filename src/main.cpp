@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <random>
+#include <unordered_map>
+#include <vector>
 
 #include <GLES3/gl32.h>
 
@@ -37,27 +40,43 @@ namespace {
         SP<Config::Values::CIntValue>   fps;
     } g_cfg;
 
+    // What the GPU gets per flake, in monitor pixels.
+    struct SInstance {
+        float x, y, radius, depth, angle;
+    };
+
+    // Simulation state, in monitor-local logical coordinates.
+    struct SFlake {
+        float     x, y, depth, variance, phase;
+        CBox      box; // area covered by the last drawn position
+        SInstance drawn;
+    };
+
+    std::unordered_map<int64_t, std::vector<SFlake>> g_flakes; // by monitor id
+
     struct {
         bool                                  hidden = false; // toggled at runtime
-        GLuint                                program = 0, vao = 0;
+        GLuint                                program = 0, vao = 0, vbo = 0;
         std::chrono::steady_clock::time_point start, last;
-        float                                 drift = 0.F, gust = 0.F;
+        float                                 windSpeed = 0.F, gust = 0.F;
         double                                lastCursorX = 0;
         SP<CEventLoopTimer>                   timer;
         CHyprSignalListener                   stage;
         SP<IPC::Socket1::SCommand>            command;
     } g_state;
 
-    const char* VERT = R"GLSL(#version 300 es
-void main() {
-    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
-    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
-}
-)GLSL";
+    const char* VERT =
+#include "flake.vert"
+        ;
 
     const char* FRAG =
-#include "snow.frag"
+#include "flake.frag"
         ;
+
+    float random01() {
+        static std::mt19937 rng{std::random_device{}()};
+        return std::uniform_real_distribution<float>{0.F, 1.F}(rng);
+    }
 
     bool active() {
         return !g_state.hidden && g_cfg.enabled->value() && g_cfg.snow->value();
@@ -96,11 +115,24 @@ void main() {
         glGetProgramiv(g_state.program, GL_LINK_STATUS, &ok);
         if (!ok)
             throw std::runtime_error("[xmas] shader link failed");
+        GLint prevVao = 0, prevBuffer = 0;
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+        glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
         glGenVertexArrays(1, &g_state.vao);
+        glGenBuffers(1, &g_state.vbo);
+        glBindVertexArray(g_state.vao);
+        for (GLuint i = 0; i < 2; ++i) {
+            glEnableVertexAttribArray(i);
+            glVertexAttribDivisor(i, 1);
+        }
+        glBindVertexArray(prevVao);
+        glBindBuffer(GL_ARRAY_BUFFER, prevBuffer);
     }
 
-    void uniform(const char* name, float v) {
-        glUniform1f(glGetUniformLocation(g_state.program, name), v);
+    void pointAttributes(size_t first) {
+        const auto base = first * sizeof(SInstance);
+        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(SInstance), reinterpret_cast<void*>(base));
+        glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, sizeof(SInstance), reinterpret_cast<void*>(base + offsetof(SInstance, angle)));
     }
 
     class CSnowPassElement : public IPassElement {
@@ -110,36 +142,57 @@ void main() {
             if (!mon)
                 return {};
 
-            // Hyprland caches the bound program, so put back whatever was there.
-            GLint prevProgram = 0, prevVao = 0;
+            const auto it = g_flakes.find(mon->m_id);
+            if (it == g_flakes.end())
+                return {};
+
+            // Draw only inside damaged rects, otherwise translucent flakes would stack up.
+            // Group the flakes by rect so that empty rects cost no draw call.
+            static std::vector<SInstance> instances;
+            struct SBatch {
+                pixman_box32_t rect;
+                size_t         first, count;
+            };
+            static std::vector<SBatch> batches;
+            instances.clear();
+            batches.clear();
+
+            for (const auto& rect : ctx.m_data.damage.getRects()) {
+                const size_t first = instances.size();
+                for (const auto& f : it->second) {
+                    const auto& d    = f.drawn;
+                    const float half = d.radius * 2.1F + 1.F;
+                    if (d.x + half > rect.x1 && d.x - half < rect.x2 && d.y + half > rect.y1 && d.y - half < rect.y2)
+                        instances.push_back(d);
+                }
+                if (instances.size() > first)
+                    batches.push_back({rect, first, instances.size() - first});
+            }
+            if (batches.empty())
+                return {};
+
+            // Hyprland caches GL bindings, so put back whatever was there.
+            GLint prevProgram = 0, prevVao = 0, prevBuffer = 0;
             glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
             glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+            glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
 
             g_pHyprOpenGL->blend(true);
             glUseProgram(g_state.program);
             glBindVertexArray(g_state.vao);
-
-            const auto  cursor = (g_pInputManager->getMouseCoordsInternal() - mon->m_position) * mon->m_scale;
-            const float time   = std::chrono::duration<float>(std::chrono::steady_clock::now() - g_state.start).count();
-
+            glBindBuffer(GL_ARRAY_BUFFER, g_state.vbo);
+            glBufferData(GL_ARRAY_BUFFER, instances.size() * sizeof(SInstance), instances.data(), GL_STREAM_DRAW);
             glUniform2f(glGetUniformLocation(g_state.program, "uRes"), mon->m_pixelSize.x, mon->m_pixelSize.y);
-            glUniform2f(glGetUniformLocation(g_state.program, "uCursor"), cursor.x, cursor.y);
-            uniform("uTime", time);
-            uniform("uDrift", g_state.drift * mon->m_scale);
-            uniform("uDensity", g_cfg.density->value());
-            uniform("uSize", g_cfg.size->value());
-            uniform("uSpeed", g_cfg.speed->value());
-            uniform("uPush", g_cfg.cursorPush->value() * mon->m_scale);
-            uniform("uScale", mon->m_scale);
 
-            // Only touch damaged pixels, otherwise translucent flakes would stack up.
-            for (const auto& rect : ctx.m_data.damage.getRects()) {
-                g_pHyprOpenGL->scissor(ctx, &rect);
-                glDrawArrays(GL_TRIANGLES, 0, 3);
+            for (const auto& batch : batches) {
+                g_pHyprOpenGL->scissor(ctx, &batch.rect);
+                pointAttributes(batch.first);
+                glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, batch.count);
             }
             g_pHyprOpenGL->disableScissor();
 
             glBindVertexArray(prevVao);
+            glBindBuffer(GL_ARRAY_BUFFER, prevBuffer);
             glUseProgram(prevProgram);
             return {};
         }
@@ -170,24 +223,93 @@ void main() {
     }
 
     // Wind = constant breeze + gusts from horizontal cursor movement.
-    void stepWind() {
-        const auto  now = std::chrono::steady_clock::now();
-        const float dt  = std::min(std::chrono::duration<float>(now - g_state.last).count(), 0.1F);
-        g_state.last    = now;
-
+    void stepWind(float dt) {
         const double x      = g_pInputManager->getMouseCoordsInternal().x;
         const float  moved  = static_cast<float>(x - g_state.lastCursorX);
         g_state.lastCursorX = x;
 
         g_state.gust = std::clamp(g_state.gust + moved * g_cfg.cursorWind->value(), -600.F, 600.F);
         g_state.gust *= std::exp(-dt * 1.5F);
-        g_state.drift += (g_cfg.wind->value() + g_state.gust) * dt;
+        g_state.windSpeed = g_cfg.wind->value() + g_state.gust;
+    }
+
+    SFlake spawn(float x, float y) {
+        const float depth = random01();
+        return SFlake{.x = x, .y = y, .depth = depth, .variance = random01(), .phase = random01() * 6.28F, .box = {}, .drawn = {}};
+    }
+
+    // Moves every flake and damages just the pixels it left and entered.
+    void stepFlakes(PHLMONITOR mon, float dt, float time) {
+        const float  w     = mon->m_size.x, h = mon->m_size.y;
+        const float  scale = mon->m_scale;
+        auto&        flakes = g_flakes[mon->m_id];
+
+        const size_t want = static_cast<size_t>(g_cfg.density->value() * w * h / 5000.F);
+        while (flakes.size() > want) {
+            g_pHyprRenderer->damageBox(flakes.back().box);
+            flakes.pop_back();
+        }
+        while (flakes.size() < want)
+            flakes.push_back(spawn(random01() * w, random01() * h));
+
+        const auto  cursor = g_pInputManager->getMouseCoordsInternal() - mon->m_position;
+        const float push   = g_cfg.cursorPush->value();
+        const float speed  = g_cfg.speed->value();
+
+        for (auto& f : flakes) {
+            const float radius = (1.1F + 3.1F * f.depth) * (0.7F + 0.6F * f.variance) * g_cfg.size->value();
+
+            f.y += (22.F + 48.F * f.depth) * speed * dt;
+            f.x += g_state.windSpeed * (0.35F + 0.65F * f.depth) * dt;
+            f.x = std::fmod(f.x + w, w);
+            if (f.y > h + 12.F)
+            {
+                const CBox old = f.box;
+                f              = spawn(random01() * w, -12.F);
+                f.box          = old;
+            }
+
+            float x = f.x + std::sin(time * (0.4F + f.variance) + f.phase) * (6.F + 14.F * f.depth);
+            float y = f.y;
+
+            if (push > 0.F) { // flakes bend around the cursor
+                const float dx = x - cursor.x, dy = y - cursor.y;
+                const float len = std::hypot(dx, dy);
+                if (len < push && len > 0.01F) {
+                    const float k = 1.F - len / push;
+                    x += dx / len * k * k * push * 0.45F;
+                    y += dy / len * k * k * push * 0.45F;
+                }
+            }
+
+            const float half = radius * 2.1F + 2.F;
+            const CBox  box  = {mon->m_position.x + x - half, mon->m_position.y + y - half, half * 2, half * 2};
+
+            // One rect for a small step, two after a jump (respawn or wrap).
+            if (std::abs(box.x - f.box.x) < 24 && std::abs(box.y - f.box.y) < 24) {
+                const double x1 = std::min(box.x, f.box.x), y1 = std::min(box.y, f.box.y);
+                g_pHyprRenderer->damageBox(CBox{x1, y1, std::max(box.x + box.w, f.box.x + f.box.w) - x1, std::max(box.y + box.h, f.box.y + f.box.h) - y1});
+            } else {
+                g_pHyprRenderer->damageBox(f.box);
+                g_pHyprRenderer->damageBox(box);
+            }
+
+            f.box   = box;
+            f.drawn = {x * scale, y * scale, radius * scale, f.depth, time * (f.variance - 0.5F) * 0.8F + f.phase};
+        }
     }
 
     void onTick(SP<CEventLoopTimer> self, void*) {
         if (active()) {
-            stepWind();
-            damageAll();
+            const auto  now  = std::chrono::steady_clock::now();
+            const float dt   = std::min(std::chrono::duration<float>(now - g_state.last).count(), 0.1F);
+            const float time = std::chrono::duration<float>(now - g_state.start).count();
+            g_state.last     = now;
+            stepWind(dt);
+            for (const auto& mon : State::monitorState()->monitors()) {
+                if (visibleOn(mon))
+                    stepFlakes(mon, dt, time);
+            }
         }
         // Idle slowly while hidden, so config changes are still picked up.
         const int ms = active() ? 1000 / static_cast<int>(g_cfg.fps->value()) : 500;
@@ -219,7 +341,7 @@ void main() {
         addValue(g_cfg.wind = makeShared<CFloatValue>("plugin:xmas:wind", "constant wind, px/s", 12.F, SFloatValueOptions{.min = -300.F, .max = 300.F}));
         addValue(g_cfg.cursorWind = makeShared<CFloatValue>("plugin:xmas:cursor_wind", "cursor gust strength", 1.F, SFloatValueOptions{.min = 0.F, .max = 10.F}));
         addValue(g_cfg.cursorPush = makeShared<CFloatValue>("plugin:xmas:cursor_push", "cursor push radius, px", 90.F, SFloatValueOptions{.min = 0.F, .max = 400.F}));
-        addValue(g_cfg.fps = makeShared<CIntValue>("plugin:xmas:fps", "animation frame rate", 60, SIntValueOptions{.min = 10, .max = 240}));
+        addValue(g_cfg.fps = makeShared<CIntValue>("plugin:xmas:fps", "animation frame rate", 30, SIntValueOptions{.min = 10, .max = 240}));
     }
 }
 
@@ -275,5 +397,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
     g_pHyprOpenGL->makeEGLCurrent();
     glDeleteProgram(g_state.program);
     glDeleteVertexArrays(1, &g_state.vao);
+    glDeleteBuffers(1, &g_state.vbo);
+    g_flakes.clear();
     damageAll();
 }
