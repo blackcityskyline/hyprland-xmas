@@ -25,6 +25,8 @@ extern "C" {
 #include <lua.h>
 }
 
+using Render::GL::g_pHyprOpenGL;
+
 namespace {
 
     HANDLE g_handle = nullptr;
