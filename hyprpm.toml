@@ -1,0 +1,9 @@
+[repository]
+name = "hyprland-xmas"
+authors = ["blackcityskyline"]
+
+[xmas]
+description = "New Year effects"
+authors = ["blackcityskyline"]
+output = "xmas.so"
+build = ["make xmas.so"]

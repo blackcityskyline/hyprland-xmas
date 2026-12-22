@@ -1,0 +1,11 @@
+name: build
+on: [push, pull_request]
+jobs:
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm base-devel git hyprland lua
+      - uses: actions/checkout@v4
+      - run: pacman -Q hyprland gcc
+      - run: make
