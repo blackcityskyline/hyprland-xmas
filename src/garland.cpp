@@ -65,8 +65,8 @@ namespace {
             n = 0;
         };
         for (const auto& p : g.prims) {
-            const bool glow = p.kind == Geom::GLOW;
-            if (lightsOnly && !glow && p.kind != Geom::BULB)
+            const bool glow = static_cast<int>(p.kind) == Geom::GLOW;
+            if (lightsOnly && !glow && static_cast<int>(p.kind) != Geom::BULB)
                 continue;
             const float r = p.radius + 2;
             const float a = std::min(p.ax, p.bx) - r, b = std::min(p.ay, p.by) - r;
