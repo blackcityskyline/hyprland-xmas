@@ -37,7 +37,7 @@ namespace {
     HANDLE g_handle = nullptr;
 
     struct {
-        SP<Config::Values::CBoolValue>  enabled, snow, pauseFullscreen;
+        SP<Config::Values::CBoolValue>  enabled, snow, pauseFullscreen, fullRedraw;
         SP<Config::Values::CFloatValue> density, size, speed, wind, cursorWind, cursorPush;
         SP<Config::Values::CIntValue>   fps;
     } g_cfg;
@@ -276,6 +276,10 @@ namespace {
         const float push   = g_cfg.cursorPush->value();
         const float speed  = g_cfg.speed->value();
 
+        // Many small rects cost CPU (the compositor redraws every surface once per rect),
+        // one full rect costs GPU. Which is cheaper depends on the machine.
+        const bool full = g_cfg.fullRedraw->value();
+
         for (auto& f : flakes) {
             const float radius = (1.1F + 3.1F * f.depth) * (0.7F + 0.6F * f.variance) * g_cfg.size->value();
 
@@ -306,7 +310,9 @@ namespace {
             const CBox  box  = {mon->m_position.x + x - half, mon->m_position.y + y - half, half * 2, half * 2};
 
             // One rect for a small step, two after a jump (respawn or wrap).
-            if (std::abs(box.x - f.box.x) < 24 && std::abs(box.y - f.box.y) < 24) {
+            if (full)
+                ; // damaged once, below
+            else if (std::abs(box.x - f.box.x) < 24 && std::abs(box.y - f.box.y) < 24) {
                 const double x1 = std::min(box.x, f.box.x), y1 = std::min(box.y, f.box.y);
                 g_pHyprRenderer->damageBox(CBox{x1, y1, std::max(box.x + box.w, f.box.x + f.box.w) - x1, std::max(box.y + box.h, f.box.y + f.box.h) - y1});
             } else {
@@ -317,6 +323,9 @@ namespace {
             f.box   = box;
             f.drawn = {x * scale, y * scale, radius * scale, f.depth, time * (f.variance - 0.5F) * 0.8F + f.phase};
         }
+
+        if (full)
+            g_pHyprRenderer->damageMonitor(mon);
     }
 
     void onTick(SP<CEventLoopTimer> self, void*) {
@@ -361,6 +370,7 @@ namespace {
         addValue(g_cfg.enabled = makeShared<CBoolValue>("plugin:xmas:enabled", "master switch", true));
         addValue(g_cfg.snow = makeShared<CBoolValue>("plugin:xmas:snow", "falling snow", true));
         addValue(g_cfg.pauseFullscreen = makeShared<CBoolValue>("plugin:xmas:pause_fullscreen", "hide under fullscreen windows", true));
+        addValue(g_cfg.fullRedraw = makeShared<CBoolValue>("plugin:xmas:full_redraw", "redraw the whole screen: less CPU, more GPU", false));
         addValue(g_cfg.density = makeShared<CFloatValue>("plugin:xmas:density", "snow density", 0.45F, SFloatValueOptions{.min = 0.F, .max = 1.F}));
         addValue(g_cfg.size = makeShared<CFloatValue>("plugin:xmas:size", "flake size", 1.F, SFloatValueOptions{.min = 0.3F, .max = 3.F}));
         addValue(g_cfg.speed = makeShared<CFloatValue>("plugin:xmas:speed", "fall speed", 1.F, SFloatValueOptions{.min = 0.F, .max = 4.F}));

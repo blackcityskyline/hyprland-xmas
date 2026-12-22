@@ -20,6 +20,7 @@ hyprctl plugin unload "$PWD/xmas.so"
 | `enabled` | true | |
 | `snow` | true | |
 | `pause_fullscreen` | true | |
+| `full_redraw` | false | less CPU, more GPU |
 | `density` | 0.45 | 0–1 |
 | `size` | 1.0 | 0.3–3 |
 | `speed` | 1.0 | 0–4 |
