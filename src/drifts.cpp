@@ -40,6 +40,7 @@ namespace {
 
     struct SLump {
         float x, y, vx, vy, radius, age;
+        int   stage = 0;
     };
 
     // One stretch of a drift between two samples, monitor-independent: window-local logical px.
@@ -71,10 +72,10 @@ namespace {
         return {l.box.x - 2, l.box.y + l.box.h - tall, l.box.w + 4, tall + 2};
     }
 
-    void drop(float x, float y, float height) {
+    void drop(float x, float y, float height, int stage = 0) {
         if (g.lumps.size() >= 240)
             return;
-        g.lumps.push_back({x, y, (random01() - 0.5F) * 50, random01() * 40, std::clamp(1.2F + height * 0.35F, 1.5F, 7.F), 0});
+        g.lumps.push_back({x, y, (random01() - 0.5F) * 50, random01() * 40, std::clamp(1.2F + height * 0.35F, 1.5F, 7.F), 0, stage});
     }
 
     void shed(SLedge& l) {
@@ -298,6 +299,18 @@ namespace Drifts {
         std::erase_if(g.lumps, [](const SLump& p) { return p.age > 1.4F; });
     }
 
+    float maxHeight() {
+        return g_cfg.max->value();
+    }
+
+    float rate() {
+        return g_cfg.rate->value();
+    }
+
+    void spawnLump(float x, float y, float height, int stage) {
+        drop(x, y, height, stage);
+    }
+
     bool land(float x, float y0, float y1, float radius) {
         for (auto& [key, l] : g.ledges) {
             if (!l.visible || l.still < 0.5F || x < l.box.x || x > l.box.x + l.box.w)
@@ -312,9 +325,11 @@ namespace Drifts {
         return false;
     }
 
-    void lumps(PHLMONITOR mon, std::vector<SInstance>& out) {
+    void lumps(PHLMONITOR mon, int stage, std::vector<SInstance>& out) {
         const float scale = mon->m_scale;
         for (const auto& p : g.lumps) {
+            if (p.stage != stage)
+                continue;
             const float fade = std::clamp((1.4F - p.age) / 0.4F, 0.F, 1.F);
             out.push_back({static_cast<float>((p.x - mon->m_position.x) * scale), static_cast<float>((p.y - mon->m_position.y) * scale), p.radius * fade * scale, 0.75F, 0, 0});
         }

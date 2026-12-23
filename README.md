@@ -13,6 +13,18 @@ hyprctl xmas toggle
 hyprctl plugin unload "$PWD/xmas.so"
 ```
 
+## Wallpaper snow
+
+Flat wallpaper foreground contours come from a sidecar JSON. Prepare it from the wallpaper and a foreground mask:
+
+```sh
+python3 tools/prep.py wallpaper.png --mask foreground-mask.png
+# or from a depth map (white = near), per-monitor and fit mode:
+python3 tools/prep.py wallpaper.png --depth depth.png --fit cover --output LVDS-1
+```
+
+The sidecar goes to `~/.cache/hyprland-xmas/current.json` and is hot-reloaded by the plugin. `wallpaper_mode = "always" | "empty" | "off"`.
+
 ## Default config
 
 Every option with its default. Copy it into your config and change what you need.
@@ -37,6 +49,16 @@ hl.config({ plugin = { xmas = {
     drift_max           = 16,    -- px, 4..60
     drift_rate          = 1.0,   -- 0..20, how fast they grow
     shovel              = true,  -- the cursor ploughs them
+
+    -- snow on wallpaper foreground contours (tools/prep.py makes the sidecar)
+    wallpaper_mode      = "always", -- "always" | "empty" | "off"
+    wallpaper_sidecar   = "~/.cache/hyprland-xmas/current.json",
+
+    -- snow on wayland layers (optional)
+    layer_drifts        = false,
+    layer_edges         = "top",  -- top | bottom | left | right | both | all
+    layer_rounding      = 8,      -- px
+    layer_exclude       = "skwd-paper,depthscape:,wallpaper",
 
     -- cursor
     melt                = true,  -- catch flakes, they melt on the cursor

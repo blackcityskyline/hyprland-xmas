@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2560" height="1440" viewBox="0 0 2560 1440">
+<defs>
+  <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#061326"/><stop offset="0.55" stop-color="#12335e"/><stop offset="1" stop-color="#3d6fa0"/>
+  </linearGradient>
+  <radialGradient id="moonGlow" cx="0.5" cy="0.5" r="0.5">
+    <stop offset="0" stop-color="#eaf4ff" stop-opacity="0.95"/><stop offset="0.22" stop-color="#b7d8ff" stop-opacity="0.55"/><stop offset="1" stop-color="#b7d8ff" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="snowHill" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#eaf3ff"/><stop offset="0.35" stop-color="#b9d2ef"/><stop offset="1" stop-color="#5f84b5"/>
+  </linearGradient>
+  <linearGradient id="far1" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1b4069"/><stop offset="1" stop-color="#0e2745"/></linearGradient>
+  <linearGradient id="far2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a5a88"/><stop offset="1" stop-color="#173759"/></linearGradient>
+  <linearGradient id="mid" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#72a4d2"/><stop offset="1" stop-color="#345d8c"/></linearGradient>
+  <filter id="blur30"><feGaussianBlur stdDeviation="30"/></filter>
+  <filter id="blur12"><feGaussianBlur stdDeviation="12"/></filter>
+</defs>
+<rect width="2560" height="1440" fill="url(#sky)"/>
+<circle cx="2050" cy="260" r="300" fill="url(#moonGlow)"/>
+<circle cx="2050" cy="260" r="72" fill="#f2f8ff"/>
+<g fill="#e9f3ff" opacity="0.9">
+  <circle cx="180" cy="160" r="3"/><circle cx="430" cy="260" r="2"/><circle cx="720" cy="120" r="3"/><circle cx="980" cy="230" r="2.5"/><circle cx="1240" cy="140" r="3"/><circle cx="1510" cy="300" r="2"/><circle cx="1720" cy="170" r="2.5"/><circle cx="2320" cy="160" r="3"/><circle cx="2440" cy="360" r="2"/><circle cx="820" cy="360" r="2"/><circle cx="300" cy="420" r="2.5"/><circle cx="1600" cy="440" r="2"/>
+</g>
+<path d="M0 900 L260 690 L520 850 L790 610 L1060 830 L1320 650 L1600 850 L1880 700 L2160 860 L2400 680 L2560 800 L2560 1440 L0 1440 Z" fill="url(#far1)"/>
+<path d="M0 1030 L300 850 L560 980 L840 790 L1120 970 L1410 820 L1680 990 L1960 850 L2240 990 L2560 850 L2560 1440 L0 1440 Z" fill="url(#far2)" opacity="0.95"/>
+<path d="M0 1120 C350 980 650 1070 960 1100 C1320 1135 1580 1010 1900 1045 C2200 1078 2400 1000 2560 1050 L2560 1440 L0 1440 Z" fill="url(#mid)"/>
+<path d="M0 1160 C350 1050 700 1130 1050 1150 C1430 1172 1760 1080 2080 1100 C2300 1114 2450 1065 2560 1090 L2560 1440 L0 1440 Z" fill="#dce9f8" opacity="0.55"/>
+<g filter="url(#blur12)" opacity="0.55">
+  <ellipse cx="520" cy="1260" rx="420" ry="60" fill="#ffffff"/>
+  <ellipse cx="1900" cy="1320" rx="520" ry="70" fill="#ffffff"/>
+</g>
+
+  <!-- foreground snowy mound -->
+  <path d="M0 1440 L0 1120 C380 1050 720 1180 1080 1210 C1460 1240 1900 1080 2560 1160 L2560 1440 Z" fill="url(#snowHill)"/>
+  <!-- left pine -->
+  <g>
+    <rect x="315" y="1040" width="70" height="260" rx="18" fill="#20130d"/>
+    <path d="M350 360 C420 500 470 600 520 700 C450 690 400 690 350 705 C300 690 250 690 180 700 C230 600 280 500 350 360 Z" fill="#0f3b34"/>
+    <path d="M350 560 C440 700 510 820 590 930 C500 915 430 920 350 940 C270 920 200 915 110 930 C190 820 260 700 350 560 Z" fill="#0c332d"/>
+    <path d="M350 790 C480 930 590 1050 700 1150 C590 1130 470 1135 350 1160 C230 1135 110 1130 0 1150 C110 1050 220 930 350 790 Z" fill="#092a25"/>
+  </g>
+  <!-- right pine -->
+  <g>
+    <rect x="2110" y="1000" width="64" height="290" rx="16" fill="#20130d"/>
+    <path d="M2142 300 C2205 430 2250 520 2300 620 C2235 610 2190 615 2142 630 C2094 615 2049 610 1984 620 C2034 520 2079 430 2142 300 Z" fill="#0f3b34"/>
+    <path d="M2142 520 C2225 650 2290 760 2365 870 C2285 850 2215 860 2142 880 C2069 860 1999 850 1919 870 C1994 760 2059 650 2142 520 Z" fill="#0c332d"/>
+    <path d="M2142 750 C2260 890 2360 1010 2470 1120 C2360 1095 2240 1100 2142 1130 C2044 1100 1924 1095 1814 1120 C1924 1010 2024 890 2142 750 Z" fill="#092a25"/>
+  </g>
+  <!-- sitting cat silhouette on foreground mound: curved head/back/tail -->
+  <g fill="#101722">
+    <path d="M1680 1120 C1650 980 1665 820 1770 720 C1835 658 1940 650 2010 710 C2085 775 2100 930 2070 1120 C2000 1100 1890 1092 1820 1098 C1780 1100 1730 1108 1680 1120 Z"/>
+    <circle cx="1885" cy="655" r="128"/>
+    <path d="M1795 575 L1790 405 L1920 520 Z"/>
+    <path d="M1975 575 L1980 405 L1850 520 Z"/>
+    <path d="M1640 1080 C1510 1040 1445 970 1450 850 C1454 745 1550 700 1625 760 C1690 812 1660 900 1595 885 C1550 875 1535 840 1558 810 C1530 840 1540 925 1610 970 C1655 1000 1700 1010 1740 1020 Z"/>
+  </g>
+  <!-- little foreground bush/snow boulders -->
+  <path d="M930 1190 C900 1120 960 1060 1025 1080 C1040 1000 1150 990 1180 1070 C1265 1060 1305 1140 1265 1200 Z" fill="#0b2b38"/>
+  <path d="M1250 1210 C1225 1160 1270 1110 1320 1125 C1340 1070 1430 1075 1450 1135 C1515 1130 1540 1190 1505 1220 Z" fill="#0d3342"/>
+
+<g fill="#ffffff" opacity="0.75">
+  <circle cx="220" cy="760" r="5"/><circle cx="490" cy="620" r="4"/><circle cx="1080" cy="520" r="5"/><circle cx="1320" cy="700" r="4"/><circle cx="1640" cy="500" r="4"/><circle cx="1980" cy="640" r="5"/><circle cx="2320" cy="560" r="4"/><circle cx="2440" cy="900" r="4"/><circle cx="90" cy="980" r="4"/><circle cx="1560" cy="860" r="3"/><circle cx="700" cy="900" r="3"/>
+</g>
+</svg>

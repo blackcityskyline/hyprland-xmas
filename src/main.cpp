@@ -27,6 +27,7 @@
 #include "drifts.hpp"
 #include "flake.hpp"
 #include "garland.hpp"
+#include "surfaces.hpp"
 #include "spin.hpp"
 
 extern "C" {
@@ -84,6 +85,14 @@ namespace {
 
     const char* PRIM_FRAG =
 #include "prim.frag"
+        ;
+
+    const char* CURVE_VERT =
+#include "curve.vert"
+        ;
+
+    const char* CURVE_FRAG =
+#include "curve.frag"
         ;
 
     constexpr const char* DRIFT_VERT =
@@ -147,6 +156,7 @@ namespace {
         g_state.program = link(VERT, FRAG);
         Garland::initGL(link(PRIM_VERT, PRIM_FRAG));
         Drifts::initGL(link(DRIFT_VERT, DRIFT_FRAG));
+        Surfaces::initGL(link(CURVE_VERT, CURVE_FRAG));
         GLint prevVao = 0, prevBuffer = 0;
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
         glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
@@ -169,13 +179,18 @@ namespace {
 
     class CSnowPassElement : public IPassElement {
       public:
+        explicit CSnowPassElement(int stage = 0) : m_stage(stage) {}
+
         std::vector<UP<IPassElement>> draw(Render::CRenderContext& ctx) override {
             const auto mon = ctx.m_data.pMonitor.lock();
             if (!mon)
                 return {};
 
-            const auto it = g_flakes.find(mon->m_id);
-            if (it == g_flakes.end())
+            const auto it = m_stage == 0 ? g_flakes.find(mon->m_id) : g_flakes.end();
+            static std::vector<SInstance> lumps;
+            lumps.clear();
+            Drifts::lumps(mon, m_stage, lumps);
+            if (it == g_flakes.end() && lumps.empty())
                 return {};
 
             // Draw only inside damaged rects, otherwise translucent flakes would stack up.
@@ -189,10 +204,6 @@ namespace {
             instances.clear();
             batches.clear();
 
-            static std::vector<SInstance> lumps;
-            lumps.clear();
-            Drifts::lumps(mon, lumps);
-
             for (const auto& rect : ctx.m_data.damage.getRects()) {
                 const size_t first = instances.size();
                 const auto  add   = [&](const SInstance& d) {
@@ -200,8 +211,9 @@ namespace {
                     if (d.x + half > rect.x1 && d.x - half < rect.x2 && d.y + half > rect.y1 && d.y - half < rect.y2)
                         instances.push_back(d);
                 };
-                for (const auto& f : it->second)
-                    add(f.drawn);
+                if (it != g_flakes.end())
+                    for (const auto& f : it->second)
+                        add(f.drawn);
                 for (const auto& d : lumps)
                     add(d);
                 if (instances.size() > first)
@@ -254,6 +266,9 @@ namespace {
                 return std::nullopt;
             return CBox{{}, mon->m_size};
         }
+
+      private:
+        int m_stage = 0;
     };
 
     void damageAll() {
@@ -319,7 +334,8 @@ namespace {
                 f.x += g_state.windSpeed * (0.35F + 0.65F * f.depth) * dt;
                 f.x = std::fmod(f.x + w, w);
                 const float sway = std::sin(time * (0.4F + f.variance) + f.phase) * (6.F + 14.F * f.depth);
-                if (Drifts::land(mon->m_position.x + f.x + sway, mon->m_position.y + from, mon->m_position.y + f.y, radius))
+                if (Drifts::land(mon->m_position.x + f.x + sway, mon->m_position.y + from, mon->m_position.y + f.y, radius) ||
+                    Surfaces::land(mon->m_position.x + f.x + sway, mon->m_position.y + from, mon->m_position.y + f.y, radius))
                     f.y = h + 100.F; // spent: it starts again from the sky
             }
             if (f.y > h + 12.F || f.melt >= 1.F)
@@ -401,9 +417,12 @@ namespace {
                 }
                 g_state.lastCursor = cursor;
                 Drifts::step(std::min(dt, 0.1F), cursor);
+                Surfaces::step(std::min(dt, 0.1F), cursor);
             }
-        } else
+        } else {
             Drifts::clear();
+            Surfaces::clear();
+        }
 
         const int garlandStep = Garland::tick(time, master());
         const int ms          = std::min(active() ? snowStep : 250, garlandStep);
@@ -461,6 +480,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     initConfig();
     Garland::initConfig(handle);
     Drifts::initConfig(handle);
+    Surfaces::initConfig(handle);
     initGL();
 
     g_state.start = g_state.last = std::chrono::steady_clock::now();
@@ -469,9 +489,19 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_state.stage = Event::bus()->m_events.render.stage.listen([](Event::SRenderStageEvent event) {
         if (!event.context || !event.monitor)
             return;
+        if (event.stage == RENDER_BEGIN)
+            Surfaces::onStage(event.stage, event.context->get(), event.monitor);
+        if (event.stage == RENDER_POST_WALLPAPER) {
+            Surfaces::onStage(event.stage, event.context->get(), event.monitor);
+            if (master())
+                event.context->get().m_pass.add(makeUnique<CSnowPassElement>(1));
+        }
         if (event.stage == RENDER_PRE_WINDOWS) {
             Garland::onPreWindows();
             Drifts::onPreWindows();
+            Surfaces::onStage(event.stage, event.context->get(), event.monitor);
+            if (master())
+                event.context->get().m_pass.add(makeUnique<CSnowPassElement>(2));
         }
         // the drifts go in first, so that the lamps hang in front of the snow
         if (event.stage == RENDER_POST_WINDOW && active())
@@ -480,6 +510,11 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             Garland::onPostWindow(event.context->get(), event.monitor);
         if (event.stage == RENDER_POST_WINDOWS && master())
             Garland::onPostWindows(event.context->get(), event.monitor);
+        if (event.stage == RENDER_LAST_MOMENT) {
+            Surfaces::onStage(event.stage, event.context->get(), event.monitor);
+            if (master())
+                event.context->get().m_pass.add(makeUnique<CSnowPassElement>(3));
+        }
         if (event.stage != RENDER_POST_WINDOWS || !visibleOn(event.monitor))
             return;
         event.context->get().m_pass.add(makeUnique<CSnowPassElement>());
@@ -501,7 +536,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                                                           });
     HyprlandAPI::addLuaFunction(handle, "xmas", "toggle", luaToggle);
 
-    return {"xmas", "New Year effects", "blackcityskyline", "0.8"};
+    return {"xmas", "New Year effects", "blackcityskyline", "0.9"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
@@ -513,6 +548,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
     g_pHyprOpenGL->makeEGLCurrent();
     Garland::exitGL();
     Drifts::exitGL();
+    Surfaces::exitGL();
     glDeleteProgram(g_state.program);
     glDeleteVertexArrays(1, &g_state.vao);
     glDeleteBuffers(1, &g_state.vbo);
