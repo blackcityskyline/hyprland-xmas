@@ -28,7 +28,7 @@ namespace {
 
     struct {
         SP<Config::Values::CBoolValue>  enabled, borders, focus, floating;
-        SP<Config::Values::CColorValue> focusColor;
+        SP<Config::Values::CColorValue> color, color2, focusColor, focusColor2;
         SP<Config::Values::CFloatValue> glow, dim;
         SP<Config::Values::CIntValue>   wire, seed, fps;
     } g_cfg;
@@ -291,7 +291,8 @@ namespace {
         if (rewire || time - s.lastLights >= 1.F / fps - 0.004F) {
             s.lastLights      = time;
             s.at              = origin;
-            const auto  color = Geom::hex(static_cast<unsigned>(g_cfg.focusColor->value()));
+            const auto  rgb = [](const SP<Config::Values::CColorValue>& v) { return Geom::hex(static_cast<unsigned>(v->value())); };
+            const std::array<Geom::SColor, 2> base{rgb(g_cfg.color), rgb(g_cfg.color2)}, focused{rgb(g_cfg.focusColor), rgb(g_cfg.focusColor2)};
             const float half  = s.plan.half;
             const float dim   = g_cfg.dim->value();
             const auto  look  = [&](const SFocus& f, float x, float y) {
@@ -306,10 +307,10 @@ namespace {
                 }
                 return now;
             };
-            Geom::emitLights(s.lights, s.plan, time, g_cfg.glow->value(), g_cfg.wire->value(), color, tint);
+            Geom::emitLights(s.lights, s.plan, time, g_cfg.glow->value(), g_cfg.wire->value(), base, focused, tint);
             if (rewire) { // the wire is rebuilt only when it changes
                 damage(s.covered);
-                Geom::emitWire(s.wire, s.plan, s.windows, g_cfg.wire->value(), color, tint);
+                Geom::emitWire(s.wire, s.plan, s.windows, g_cfg.wire->value(), focused[0], tint);
                 s.covered.clear();
                 cover(s.covered, s.wire, origin);
                 cover(s.covered, s.lights, origin);
@@ -429,8 +430,11 @@ namespace Garland {
         add(g_cfg.enabled = makeShared<CBoolValue>("plugin:xmas:garland", "one garland over the tiled windows", true));
         add(g_cfg.borders = makeShared<CBoolValue>("plugin:xmas:garland_borders", "only around windows that have borders", true));
         add(g_cfg.focus = makeShared<CBoolValue>("plugin:xmas:garland_focus", "tint the lights touching the focused window", true));
-        add(g_cfg.focusColor = makeShared<CColorValue>("plugin:xmas:garland_focus_color", "tint of the focused window", 0xFF10B4FF));
-        add(g_cfg.dim = makeShared<CFloatValue>("plugin:xmas:garland_focus_dim", "how much lamps away from focus dim", 0.45F, SFloatValueOptions{.min = 0.F, .max = 1.F}));
+        add(g_cfg.color = makeShared<CColorValue>("plugin:xmas:garland_color", "lamp colour", 0xFFFFA726));
+        add(g_cfg.color2 = makeShared<CColorValue>("plugin:xmas:garland_color_2", "second lamp colour, taking turns", 0xFFFF3B30));
+        add(g_cfg.focusColor = makeShared<CColorValue>("plugin:xmas:garland_focus_color", "lamp colour at the focused window", 0xFF10B4FF));
+        add(g_cfg.focusColor2 = makeShared<CColorValue>("plugin:xmas:garland_focus_color_2", "second colour at the focused window", 0xFF2EF5A0));
+        add(g_cfg.dim = makeShared<CFloatValue>("plugin:xmas:garland_focus_dim", "how much lamps away from focus dim", 0.25F, SFloatValueOptions{.min = 0.F, .max = 1.F}));
         add(g_cfg.floating = makeShared<CBoolValue>("plugin:xmas:garland_floating", "floating windows get their own garland", true));
         add(g_cfg.glow = makeShared<CFloatValue>("plugin:xmas:garland_glow", "halo strength", 0.55F, SFloatValueOptions{.min = 0.F, .max = 1.F}));
         add(g_cfg.wire = makeShared<CIntValue>("plugin:xmas:garland_wire", "0 copper, 1 dark green", 0, SIntValueOptions{.min = 0, .max = 1}));

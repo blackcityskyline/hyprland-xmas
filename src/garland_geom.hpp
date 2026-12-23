@@ -12,7 +12,7 @@
 
 namespace Geom {
 
-    enum eKind : int { LINE = 0, GLOW = 1, BULB = 2, VIVID = 3 }; // VIVID: a lamp keeping its colour
+    enum eKind : int { LINE = 0, GLOW = 1, BULB = 2 };
 
     struct SPrim {
         float ax, ay, bx, by; // segment ends (a == b for a dot)
@@ -470,14 +470,14 @@ namespace Geom {
             }
         }
 
-        void lamp(const SPoint& p, const SPoint& q, float id, bool dying, int strand) {
+        void lamp(const SPoint& p, const SPoint& q, float id, bool dying, int tone, int strand) {
             const float d  = std::max(std::hypot(p.x - q.x, p.y - q.y), 0.001F);
             const float sd = rnd(id) > 0.5F ? 1 : -1;
             const float nx = -(p.y - q.y) / d * sd, ny = (p.x - q.x) / d * sd;
             const float ang = std::atan2(ny + 0.7F, nx) + (rnd(id + 40) - 0.5F) * 1.1F;
             const float cx = std::cos(ang), cy = std::sin(ang), len = 3 + rnd(id + 80) * 4;
             const float ex = p.x + cx * len, ey = p.y + cy * len;
-            m_plan.bulbs.push_back({p.x, p.y, ex, ey, ex + cx * 3, ey + cy * 3, cx, cy, p.rx, p.ry, p.s, id, 13 + rnd(id + 120) * 9, std::min(3, static_cast<int>(rnd(id + 160) * 4)), dying, strand});
+            m_plan.bulbs.push_back({p.x, p.y, ex, ey, ex + cx * 3, ey + cy * 3, cx, cy, p.rx, p.ry, p.s, id, 13 + rnd(id + 120) * 9, tone, dying, strand});
         }
 
         // Lights sit unevenly: dense on the dressed runs, sparse along the way.
@@ -487,10 +487,11 @@ namespace Geom {
                 float       id = st.key * 97 + m_seed; // by key: lamps don't reshuffle when windows open
                 if (st.stub()) { // most torn ends are dark, some carry one failing lamp
                     if (st.pts.size() > 4 && rnd(id + 7) > 0.45F)
-                        lamp(st.pts[st.pts.size() - 3], st.pts[st.pts.size() - 4], id, true, n);
+                        lamp(st.pts[st.pts.size() - 3], st.pts[st.pts.size() - 4], id, true, rnd(id + 160) > 0.5F, n);
                     continue;
                 }
                 float  next = st.s0 + 8 + rnd(id) * 14;
+                int    tone = rnd(id + 160) > 0.5F; // the two colours take turns
                 size_t i    = 1;
                 while (next < st.s0 + st.len) {
                     while (i < st.pts.size() - 1 && st.pts[i].s < next)
@@ -498,7 +499,7 @@ namespace Geom {
                     const auto& p = st.pts[i];
                     ++id;
                     if (p.z > 0)
-                        lamp(p, st.pts[i - 1], id, false, n);
+                        lamp(p, st.pts[i - 1], id, false, tone ^= 1, n);
                     next += p.dressed ? (rnd(id + 200) > 0.75F ? 6 : 15 + rnd(id + 240) * 26) : 48 + rnd(id + 240) * 40;
                 }
             }
@@ -602,8 +603,7 @@ namespace Geom {
     }
 
     template <typename F>
-    void emitLights(std::vector<SPrim>& out, const SPlan& plan, float t, float glow, int wire, SColor focus, F&& tint) {
-        static const unsigned TONES[] = {0xFFB44D, 0xFFC870, 0xFFDCA0, 0xFFEFD0};
+    void emitLights(std::vector<SPrim>& out, const SPlan& plan, float t, float glow, int wire, const std::array<SColor, 2>& base, const std::array<SColor, 2>& focused, F&& tint) {
         const SColor          stalk   = hex(wire ? 0x46684F : 0xB98A55);
         out.clear();
         for (const auto& b : plan.bulbs) {
@@ -617,14 +617,13 @@ namespace Geom {
             const STint look    = tint(b.rx, b.ry);
             const float w       = look.focus;
             const float v       = std::min(1.F, breathe + w * 0.2F + fresh) * flicker * look.bright;
-            const auto  halo    = mix({1.F, 0.68F, 0.3F}, focus, w);
+            const auto  tone    = mix(base[b.tone], focused[b.tone], w);
             const float radius  = (b.glow + fresh * 14) * (0.4F + glow) * (1 + w * 0.45F);
-            out.push_back({b.tx, b.ty, b.tx, b.ty, radius, GLOW, halo.r, halo.g, halo.b, std::min(1.F, v * glow * (1 + w * 0.5F))});
+            out.push_back({b.tx, b.ty, b.tx, b.ty, radius, GLOW, tone.r, tone.g, tone.b, std::min(1.F, v * glow * (1 + w * 0.5F))});
             line(out, b.px, b.py, b.ex, b.ey, 0.5F, stalk, 1);
             line(out, b.tx - b.cx * 1.7F, b.ty - b.cy * 1.7F, b.tx + b.cx * 1.7F, b.ty + b.cy * 1.7F, 1.9F, hex(0x4A3A28), 1);
-            const auto  tone = mix(hex(TONES[b.tone]), focus, w);
-            const float size = 1.9F + w * 0.6F;
-            out.push_back({b.tx - b.cx * 1.7F, b.ty - b.cy * 1.7F, b.tx + b.cx * 1.7F, b.ty + b.cy * 1.7F, size, static_cast<float>(w > 0.5F ? VIVID : BULB), tone.r, tone.g, tone.b, v});
+            const float size = 2.3F + w * 0.4F;
+            out.push_back({b.tx - b.cx * 1.7F, b.ty - b.cy * 1.7F, b.tx + b.cx * 1.7F, b.ty + b.cy * 1.7F, size, BULB, tone.r, tone.g, tone.b, v});
         }
     }
 }

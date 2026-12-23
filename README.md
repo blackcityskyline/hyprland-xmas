@@ -45,8 +45,11 @@ hl.config({ plugin = { xmas = {
     garland             = true,
     garland_borders     = true,  -- true: only windows with borders, false: all tiled windows
     garland_focus       = true,  -- tint the lamps touching the focused window
-    garland_focus_color = "rgb(10b4ff)",
-    garland_focus_dim   = 0.45,  -- 0..1, how much lamps away from the focus dim
+    garland_color       = "rgb(ffa726)",  -- amber   \ take turns
+    garland_color_2     = "rgb(ff3b30)",  -- red     /
+    garland_focus_color   = "rgb(10b4ff)",  -- blue  \ the same at the focused window
+    garland_focus_color_2 = "rgb(2ef5a0)",  -- mint  /
+    garland_focus_dim   = 0.25,  -- 0..1, how much lamps away from the focus dim
     garland_floating    = true,  -- floating windows get their own garland
     garland_glow        = 0.55,  -- 0..1
     garland_wire        = 0,     -- 0 copper, 1 green
