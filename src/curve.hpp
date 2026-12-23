@@ -101,7 +101,7 @@ class CCurvePile {
     }
 
     // A flake moved from y0 to y1 at x. True if it settled on this contour.
-    bool land(float x, float y0, float y1, float radius, float rate, std::vector<SSpill>& spills) {
+    bool land(float x, float y0, float y1, float radius, float rate, std::vector<SSpill>& spills, int* hitIndex = nullptr) {
         int   best = -1;
         float bestDx = 1e9F;
         const float reach = std::max(COL, radius) * 1.4F;
@@ -120,6 +120,10 @@ class CCurvePile {
         }
         if (best < 0)
             return false;
+        if (hitIndex)
+            *hitIndex = best;
+        if (hitIndex)
+            *hitIndex = best;
 
         // about as much snow as the flake holds, laid down wide and soft
         static constexpr float W[] = {1, 3, 5, 7, 5, 3, 1};

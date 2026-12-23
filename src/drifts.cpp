@@ -11,6 +11,7 @@
 #include <hyprland/src/config/values/types/BoolValue.hpp>
 #include <hyprland/src/config/values/types/ColorValue.hpp>
 #include <hyprland/src/config/values/types/FloatValue.hpp>
+#include <hyprland/src/config/values/types/StringValue.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
@@ -28,6 +29,7 @@ namespace {
 
     struct {
         SP<Config::Values::CBoolValue>  enabled, shovel;
+        SP<Config::Values::CStringValue> place;
         SP<Config::Values::CFloatValue> max, rate, opacity, ambient;
         SP<Config::Values::CColorValue> color, shade;
     } g_cfg;
@@ -296,6 +298,7 @@ namespace Drifts {
         using namespace Config::Values;
         const auto add = [handle](SP<IValue> v) { HyprlandAPI::addConfigValueV2(handle, v); };
         add(g_cfg.enabled = makeShared<CBoolValue>("plugin:xmas:drifts", "snow piles up on the lower edges of windows", true));
+        add(g_cfg.place = makeShared<CStringValue>("plugin:xmas:drift_place", "where drifts collect: window or screen", "window"));
         add(g_cfg.max = makeShared<CFloatValue>("plugin:xmas:drift_max", "tallest drift, px", 16.F, SFloatValueOptions{.min = 4.F, .max = 60.F}));
         add(g_cfg.rate = makeShared<CFloatValue>("plugin:xmas:drift_rate", "how fast drifts grow", 1.F, SFloatValueOptions{.min = 0.F, .max = 20.F}));
         add(g_cfg.shovel = makeShared<CBoolValue>("plugin:xmas:shovel", "the cursor shovels the drifts", true));
@@ -347,6 +350,11 @@ namespace Drifts {
         for (auto& [key, l] : g.ledges)
             l.visible = false;
 
+        if (place() == "screen") {
+            for (auto& [key, l] : g.ledges)
+                shed(key, l);
+            g.ledges.clear();
+        } else {
         for (const auto& w : Desktop::windowState()->windows()) {
             if (!w || !w->mapped() || w->isHidden())
                 continue;
@@ -385,6 +393,7 @@ namespace Drifts {
             shed(entry.first, entry.second);
             return true;
         });
+        }
 
         g.cursor = cursor;
 
@@ -410,6 +419,14 @@ namespace Drifts {
 
     float maxHeight() {
         return g_cfg.max->value();
+    }
+
+    bool enabled() {
+        return g_cfg.enabled && g_cfg.enabled->value();
+    }
+
+    std::string place() {
+        return g_cfg.place && g_cfg.place->value() == "screen" ? "screen" : "window";
     }
 
     float rate() {

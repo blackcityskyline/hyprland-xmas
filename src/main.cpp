@@ -42,7 +42,7 @@ namespace {
     HANDLE g_handle = nullptr;
 
     struct {
-        SP<Config::Values::CBoolValue>  enabled, snow, pauseFullscreen, fullRedraw, melt, spin;
+        SP<Config::Values::CBoolValue>  enabled, snow, pauseFullscreen, fullRedraw, melt, spin, cursorWindFollow;
         SP<Config::Values::CFloatValue> density, size, speed, wind, cursorWind, cursorPush, meltTime, meltRadius, spinTurns, spinBoost;
         SP<Config::Values::CIntValue>   fps;
     } g_cfg;
@@ -94,6 +94,14 @@ namespace {
 
     const char* CURVE_FRAG =
 #include "curve.frag"
+        ;
+
+    const char* PATCH_VERT =
+#include "patch.vert"
+        ;
+
+    const char* PATCH_FRAG =
+#include "patch.frag"
         ;
 
     const char* GLINT_VERT =
@@ -165,7 +173,7 @@ namespace {
         g_state.program = link(VERT, FRAG);
         Garland::initGL(link(PRIM_VERT, PRIM_FRAG));
         Drifts::initGL(link(DRIFT_VERT, DRIFT_FRAG));
-        Surfaces::initGL(link(CURVE_VERT, CURVE_FRAG));
+        Surfaces::initGL(link(CURVE_VERT, CURVE_FRAG), link(PATCH_VERT, PATCH_FRAG));
         Glints::initGL(link(GLINT_VERT, GLINT_FRAG));
         GLint prevVao = 0, prevBuffer = 0;
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
@@ -292,6 +300,11 @@ namespace {
         const float  moved  = static_cast<float>(x - g_state.lastCursorX);
         g_state.lastCursorX = x;
 
+        if (!g_cfg.cursorWindFollow->value()) {
+            g_state.gust      = 0.F;
+            g_state.windSpeed = g_cfg.wind->value();
+            return;
+        }
         g_state.gust = std::clamp(g_state.gust + moved * g_cfg.cursorWind->value(), -600.F, 600.F);
         g_state.gust *= std::exp(-dt * 1.5F);
         g_state.windSpeed = g_cfg.wind->value() + g_state.gust;
@@ -466,6 +479,7 @@ namespace {
         addValue(g_cfg.speed = makeShared<CFloatValue>("plugin:xmas:speed", "fall speed", 1.F, SFloatValueOptions{.min = 0.F, .max = 4.F}));
         addValue(g_cfg.wind = makeShared<CFloatValue>("plugin:xmas:wind", "constant wind, px/s", 12.F, SFloatValueOptions{.min = -300.F, .max = 300.F}));
         addValue(g_cfg.cursorWind = makeShared<CFloatValue>("plugin:xmas:cursor_wind", "cursor gust strength", 1.F, SFloatValueOptions{.min = 0.F, .max = 10.F}));
+        addValue(g_cfg.cursorWindFollow = makeShared<CBoolValue>("plugin:xmas:cursor_wind_follow", "cursor movement changes wind", true));
         addValue(g_cfg.cursorPush = makeShared<CFloatValue>("plugin:xmas:cursor_push", "cursor push radius, px (only with melt off)", 90.F, SFloatValueOptions{.min = 0.F, .max = 400.F}));
         addValue(g_cfg.melt = makeShared<CBoolValue>("plugin:xmas:melt", "flakes are caught by the cursor and melt", true));
         addValue(g_cfg.meltTime = makeShared<CFloatValue>("plugin:xmas:melt_time", "seconds to melt", 0.9F, SFloatValueOptions{.min = 0.2F, .max = 5.F}));
@@ -521,8 +535,11 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
             Drifts::onPostWindow(event.context->get(), event.monitor);
         if (event.stage == RENDER_POST_WINDOW && master())
             Garland::onPostWindow(event.context->get(), event.monitor);
-        if (event.stage == RENDER_POST_WINDOWS && master())
+        if (event.stage == RENDER_POST_WINDOWS && master()) {
             Garland::onPostWindows(event.context->get(), event.monitor);
+            Surfaces::onStage(event.stage, event.context->get(), event.monitor);
+            event.context->get().m_pass.add(makeUnique<CSnowPassElement>(4));
+        }
         if (event.stage == RENDER_LAST_MOMENT) {
             Surfaces::onStage(event.stage, event.context->get(), event.monitor);
             if (master())

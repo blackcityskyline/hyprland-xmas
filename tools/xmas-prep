@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Prepare a flat wallpaper for the xmas plugin: depth model -> foreground mask -> snow shelves."""
-import argparse, hashlib, os, shutil, subprocess, sys, tempfile, urllib.request
+import argparse, hashlib, json, os, shutil, subprocess, sys, tempfile, urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -87,6 +87,94 @@ def guided_filter(guide, depth, r=8, eps=0.001):
     return np.clip(box_mean(a, r) * guide + box_mean(b, r), 0.0, 1.0)
 
 
+
+def find_skwd_drawing(image, generate=True):
+    sha = hashlib.sha256(Path(image).read_bytes()).hexdigest()
+    base = Path.home() / ".cache/skwd-wall-v2/drawing-v1/prepared"
+    if base.is_dir():
+        for mf in base.glob("*/manifest.json"):
+            try:
+                m = json.loads(mf.read_text())
+                if m.get("source", {}).get("sha256") == sha and (mf.parent / "drawing.png").is_file():
+                    return mf.parent / "drawing.png"
+            except Exception:
+                pass
+    if not generate:
+        return None
+    exe, pack = shutil.which("skwd-wall-draw"), Path("/usr/share/skwd-deck/models/drawing/pack.json")
+    out = CACHE / "skwd" / sha[:16]
+    if (out / "drawing.png").is_file():
+        return out / "drawing.png"
+    if not exe or not pack.is_file():
+        return None
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    print("generating skwd drawing cache (cpu) ...", file=sys.stderr)
+    p = subprocess.run([exe, "--pack", str(pack), "--device", "cpu", "--input", str(Path(image).resolve()),
+                        "--output", str(out), "--source-sha256", sha], capture_output=True, timeout=240)
+    return out / "drawing.png" if p.returncode == 0 and (out / "drawing.png").is_file() else None
+
+
+def mask_from_drawing(drawing, threshold):
+    import numpy as np
+    from PIL import Image
+    arr = np.asarray(Image.open(drawing).convert("RGB"))
+    R = arr[:, :, 0].astype(np.float32) / 255.0
+    G = arr[:, :, 1] > 127
+    B = arr[:, :, 2].astype(np.float32)
+    w = arr.shape[1]
+    dens = box_mean(R, max(4, round(w * 0.008)))
+    dth = max(0.02, min(0.08, float(dens.mean()) * 1.6))
+    # compare depth to its neighbourhood instead of absolute height:
+    # keeps upper/lower branches equal, only locally protruding ones win
+    bg = box_mean(B, max(20, round(w * 0.06)))
+    delta = max(10, round(threshold * 66))
+    mask = G | (((bg - B) > delta) & (dens > dth))
+    protr = np.clip((bg - B) / max(delta, 1.0), 0.0, 1.25)
+    lin = np.clip(dens / max(dth, 1e-3), 0.0, 1.4)
+    weight = np.clip(np.maximum(protr * (0.25 + 0.5 * lin), G.astype(np.float32) * 0.85), 0.0, 1.0)
+    print(f"skwd drawing: subject + local depth>{delta} & lineart>{dth:.3f}", file=sys.stderr)
+    return Image.fromarray(np.where(mask, 255, 0).astype(np.uint8), mode="L"), weight
+
+
+def field_from_weight(weight, width=128):
+    import numpy as np
+    from PIL import Image as I
+    h, w = weight.shape
+    gh = max(1, round(h * width / w))
+    im = I.fromarray((np.clip(weight, 0.0, 1.0) * 255.0).astype(np.uint8), mode="L").resize((width, gh), I.Resampling.BOX)
+    return {"w": width, "h": gh, "data": list(im.tobytes())}
+
+
+def spots_from_mask(mask, weight=None):
+    import numpy as np
+    m = np.asarray(mask) > 127
+    h, w = m.shape
+    wgt = None if weight is None else np.asarray(weight, dtype=np.float32)
+    cell = max(18, round(w / 42))
+    spots = []
+    for y0 in range(0, h, cell):
+        for x0 in range(0, w, cell):
+            sub = m[y0:y0 + cell, x0:x0 + cell]
+            if sub.mean() < 0.06:
+                continue
+            if wgt is not None:
+                ws = wgt[y0:y0 + cell, x0:x0 + cell]
+                score = float(ws[sub].mean())
+                if score < 0.12:
+                    continue
+                val = np.where(sub, ws, -1.0)
+                iy, ix = np.unravel_index(int(np.argmax(val)), val.shape)
+            else:
+                ys, xs = np.nonzero(sub)
+                iy, ix = int(ys.mean()), int(xs.mean())
+                score = 0.65
+            spots.append([round((x0 + ix + 0.5) / w, 5), round((y0 + iy + 0.5) / h, 5), round(cell * 0.42 / w, 5), round(min(1.0, score), 3)])
+    print(f"spots: {len(spots)}", file=sys.stderr)
+    return spots
+
 def depth_to_mask(image, model, threshold, max_dimension):
     import numpy as np
     import onnxruntime as ort
@@ -119,56 +207,231 @@ def depth_to_mask(image, model, threshold, max_dimension):
     return mask
 
 
-def main():
-    ap = argparse.ArgumentParser(prog="xmas-prep", description="Prepare a flat wallpaper for Hyprland xmas snow")
-    ap.add_argument("image")
-    ap.add_argument("--mask", help="skip depth, use this foreground mask (white = foreground)")
-    ap.add_argument("--depth", help="skip model, use this depth image (white = near)")
+SKWD_CONFIG = Path(os.environ.get("SKWD_WALL_V2_CONFIG", Path.home() / ".config/skwd-wall-v2/config.json"))
+HOOK_NAME = "xmas-skwd-hook"
+
+
+def skwd_last_wallpaper():
+    for name in ("last-applied.json", "outputs.json"):
+        p = Path.home() / ".cache/skwd-wall-v2" / name
+        try:
+            d = json.loads(p.read_text())
+            if name == "last-applied.json":
+                path = (d.get("any") or {}).get("path")
+            else:
+                path = next((v.get("path") for v in d.values() if isinstance(v, dict) and v.get("path")), None)
+            if path and Path(path).is_file():
+                return Path(path)
+        except Exception:
+            pass
+    try:
+        out = subprocess.run(["skwd-paper-v2", "status"], capture_output=True, text=True, timeout=5).stdout
+        res = json.loads(out).get("result", {})
+        for a in res.get("assignments", []):
+            path = (a.get("source") or {}).get("path")
+            if path and Path(path).is_file():
+                return Path(path)
+    except Exception:
+        pass
+    return None
+
+
+def hook_config_entries():
+    try:
+        d = json.loads(SKWD_CONFIG.read_text())
+        return [e for e in d.get("postProcessing", []) if HOOK_NAME in str(e.get("command", ""))]
+    except Exception:
+        return []
+
+
+def set_hook(fit=None):
+    try:
+        d = json.loads(SKWD_CONFIG.read_text())
+    except Exception:
+        fail(f"cannot read skwd config: {SKWD_CONFIG}")
+    hook = Path.home() / ".local/bin" / HOOK_NAME
+    if not hook.is_file():
+        local = HERE / HOOK_NAME
+        if local.is_file():
+            hook = local
+        else:
+            fail("hook script missing; run: make install-tool")
+    items = [e for e in d.get("postProcessing", []) if HOOK_NAME not in str(e.get("command", ""))]
+    if fit:
+        log = CACHE / "hook.log"
+        cmd = f"{hook} --fit {fit} >> {log} 2>&1 &"
+        items.append({"command": cmd, "type": "static"})
+    d["postProcessing"] = items
+    SKWD_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SKWD_CONFIG.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, indent=2, ensure_ascii=False))
+    tmp.replace(SKWD_CONFIG)
+    return bool(fit)
+
+
+def status():
+    print(f"current sidecar: {CACHE / 'current.json'}")
+    try:
+        d = json.loads((CACHE / "current.json").read_text())
+        if "outputs" in d:
+            total = sum(len(o.get("shelves", [])) for o in d["outputs"].values() if isinstance(o, dict))
+            print(f"  outputs: {', '.join(d['outputs'].keys())}, {total} shelves")
+        else:
+            pts = sum(len(s.get("points", [])) for s in d.get("shelves", []))
+            print(f"  {len(d.get('shelves', []))} shelves, {pts} points, fit={d.get('fit', 'cover')}, size={d.get('size')}")
+    except Exception:
+        print("  not prepared")
+    wp = skwd_last_wallpaper()
+    if wp:
+        cache = find_skwd_drawing(wp, generate=False)
+        print(f"skwd wallpaper: {wp}")
+        print(f"  drawing cache: {'yes — ' + str(cache) if cache else 'no (will be generated or model used)'}")
+    py = CACHE / "venv/bin/python"
+    print(f"depth fallback: {'runtime ready' if py.is_file() else 'venv will be created on demand'}")
+    model = CACHE / "models/depth-anything-v2-small/model.onnx"
+    print(f"model small: {'installed' if model.is_file() else 'not downloaded yet'}")
+    entries = hook_config_entries()
+    print(f"skwd hook: {'installed — ' + entries[0]['command'] if entries else 'not installed (run: xmas-prep install-hook)'}")
+
+
+def add_prepare_args(ap, image_required=True):
+    ap.add_argument("image", nargs=None if image_required else "?")
+    ap.add_argument("--fit", default=None, choices=["cover", "fill", "contain", "fit", "stretch", "center"], help="how skwd shows the wallpaper (default cover)")
+    ap.add_argument("--threshold", type=float, default=0.45, help="foreground depth cutoff, 0..1 (default 0.45)")
+    ap.add_argument("--mask", help="use your own foreground mask PNG (white = foreground)")
+    ap.add_argument("--depth", help="use your own depth PNG (white = near)")
     ap.add_argument("--depth-cutoff", type=float, default=0.5, help="cutoff for --depth, 0..1")
-    ap.add_argument("--threshold", type=float, default=0.45, help="depth foreground threshold, 0..1")
-    ap.add_argument("--model", default="small", choices=list(MODELS), help="Depth Anything V2 model")
+    ap.add_argument("--model", default="small", choices=list(MODELS), help="Depth Anything V2 model when depth fallback is used")
     ap.add_argument("--max-dimension", type=int, default=1280, help="cap wallpaper long edge before inference")
-    ap.add_argument("--fit", default="cover", choices=["cover", "fill", "contain", "fit", "stretch", "center"])
     ap.add_argument("--output", help="monitor name for a per-output sidecar entry")
-    ap.add_argument("--out", help="sidecar output path (default ~/.cache/hyprland-xmas/current.json)")
+    ap.add_argument("--out", help="sidecar path (default ~/.cache/hyprland-xmas/current.json)")
     ap.add_argument("--max", type=float, default=18, help="max snow height, logical px")
     ap.add_argument("--tol", type=float, default=1.2, help="contour simplification tolerance")
-    ap.add_argument("--save-mask", help="also save the generated foreground mask PNG")
+    ap.add_argument("--save-mask", help="also save the generated mask PNG")
+    ap.add_argument("--no-skwd", action="store_true", help="ignore skwd drawing cache, use depth model")
     ap.add_argument("--no-download", action="store_true", help="never download runtime/model")
-    a = ap.parse_args()
 
-    image = Path(a.image).expanduser().resolve()
+
+def prepare(a, image):
+    image = Path(image).expanduser().resolve()
     if not image.is_file():
-        fail(f"no such image: {image}")
-
+        fail(f"no such wallpaper: {image}")
+    fit = a.fit or "cover"
     low = HERE / "prep.py"
-    common = [sys.executable, str(low), str(image), "--fit", a.fit, "--max", str(a.max), "--tol", str(a.tol)]
+    if not low.is_file():
+        low = Path.home() / ".local/share/hyprland-xmas/prep.py"
+    if not low.is_file():
+        fail("prep.py not found next to xmas-prep")
+    common = [sys.executable, str(low), str(image), "--fit", fit, "--max", str(a.max), "--tol", str(a.tol)]
     if a.out:
         common += ["--out", a.out]
     if a.output:
         common += ["--output", a.output]
-
     if a.mask or a.depth:
         if a.mask:
             common += ["--mask", str(Path(a.mask).expanduser())]
         else:
             common += ["--depth", str(Path(a.depth).expanduser()), "--depth-cutoff", str(a.depth_cutoff)]
-        raise SystemExit(subprocess.call(common))
-
-    ensure_runtime(a.no_download)
-    model = model_path(a.model, a.no_download)
-    mask = depth_to_mask(image, model, a.threshold, a.max_dimension)
+        return subprocess.call(common)
+    drawing = None if a.no_skwd else find_skwd_drawing(image)
+    if drawing:
+        try:
+            import numpy  # noqa: F401
+            from PIL import Image  # noqa: F401
+        except ImportError:
+            ensure_runtime(a.no_download)
+        mask, weight = mask_from_drawing(drawing, a.threshold)
+        spots = spots_from_mask(mask, weight)
+        field = field_from_weight(weight)
+        common += ["--no-snap"]
+    else:
+        ensure_runtime(a.no_download)
+        model = model_path(a.model, a.no_download)
+        mask = depth_to_mask(image, model, a.threshold, a.max_dimension)
+        spots = spots_from_mask(mask)
+        import numpy as np
+        field = field_from_weight(np.asarray(mask, dtype=np.float32) / 255.0 * 0.7)
     if a.save_mask:
         mask.save(a.save_mask)
     with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
         tmp = tf.name
+    sf = tempfile.NamedTemporaryFile(suffix=".json", delete=False, mode="w")
+    sf.write(json.dumps(spots))
+    sf.close()
+    ff = tempfile.NamedTemporaryFile(suffix=".json", delete=False, mode="w")
+    ff.write(json.dumps(field))
+    ff.close()
     try:
         mask.save(tmp)
-        common += ["--mask", tmp]
-        raise SystemExit(subprocess.call(common))
+        common += ["--mask", tmp, "--spots", sf.name, "--field", ff.name]
+        return subprocess.call(common)
     finally:
         Path(tmp).unlink(missing_ok=True)
+        Path(sf.name).unlink(missing_ok=True)
+        Path(ff.name).unlink(missing_ok=True)
+
+
+def main():
+    argv = sys.argv[1:]
+    cmds = {"prepare", "hook", "status", "install-hook", "uninstall-hook"}
+    if not argv or argv[0] in ("-h", "--help"):
+        print("""usage: xmas-prep [COMMAND] [OPTIONS]
+
+Prepare flat wallpapers for hyprland-xmas.
+
+Commands:
+  prepare WALLPAPER   prepare one wallpaper now (default when WALLPAPER is given)
+  hook [WALLPAPER]    skwd postProcessing entry point; uses wallpapers from skwd if omitted
+  install-hook        add the skwd hook to ~/.config/skwd-wall-v2/config.json
+  uninstall-hook      remove the skwd hook
+  status              show wallpaper, cache, model and hook status
+
+Examples:
+  xmas-prep ~/Pictures/wallpapers/arch-cat.webp
+  xmas-prep prepare wall.webp --fit cover --threshold 0.45
+  xmas-prep install-hook --fit fill
+  xmas-prep status
+
+If the wallpaper has a skwd drawing cache, it is reused automatically;
+otherwise Depth Anything V2 runs locally (model downloaded once into
+~/.cache/hyprland-xmas/models).
+""")
+        return 0
+    if argv[0] not in cmds:
+        if argv[0].startswith("-"):
+            argv = ["prepare"] + argv
+        else:
+            argv = ["prepare"] + argv
+    cmd = argv[0]
+    if cmd in ("status",):
+        status()
+        return 0
+    if cmd == "install-hook":
+        ap = argparse.ArgumentParser(prog="xmas-prep install-hook")
+        ap.add_argument("--fit", default="cover", choices=["cover", "fill", "contain", "fit", "stretch", "center"], help="wallpaper fit mode used by the hook")
+        a = ap.parse_args(argv[1:])
+        set_hook(a.fit)
+        print(f"skwd hook installed: {skwd_last_wallpaper() or 'next static wallpaper'}")
+        return 0
+    if cmd == "uninstall-hook":
+        set_hook(None)
+        print("skwd hook removed")
+        return 0
+    if cmd == "hook":
+        ap = argparse.ArgumentParser(prog="xmas-prep hook")
+        add_prepare_args(ap, image_required=False)
+        a = ap.parse_args(argv[1:])
+        wp = Path(a.image) if a.image else skwd_last_wallpaper()
+        if wp is None:
+            return 0
+        if a.fit is None:
+            a.fit = "cover"
+        return prepare(a, wp)
+    ap = argparse.ArgumentParser(prog="xmas-prep prepare", description="Prepare one wallpaper for Hyprland xmas")
+    add_prepare_args(ap, image_required=True)
+    a = ap.parse_args(argv[1:])
+    return prepare(a, a.image)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

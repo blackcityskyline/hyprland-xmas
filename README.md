@@ -12,6 +12,16 @@ hyprctl plugin load "$PWD/xmas.so"
 hyprctl xmas toggle
 hyprctl plugin unload "$PWD/xmas.so"
 ```
+The wallpaper preparation tool is `xmas-prep` (`tools/xmas-prep`). CLI:
+
+```sh
+xmas-prep wallpaper.png              # prepare now
+xmas-prep status                     # cache, model, sidecar, hook status
+xmas-prep install-hook --fit fill    # register the skwd postProcessing hook
+xmas-prep uninstall-hook             # remove the hook
+```
+
+The wallpaper preparation tool lives in `tools/xmas-prep` (with `tools/prep.py`). `make install-tool` installs it to `~/.local/bin/xmas-prep` and `~/.local/share/hyprland-xmas/prep.py`; `hyprpm.toml` runs that target on build/update.
 
 ## Wallpaper snow
 
@@ -26,7 +36,7 @@ tools/xmas-prep wallpaper.png --mask fg.png
 tools/xmas-prep wallpaper.png --depth depth.png --depth-cutoff 0.5
 ```
 
-The first run creates a small Python venv and downloads Depth Anything V2 (99 MB) into `~/.cache/hyprland-xmas/`. Use `--no-download` to forbid network, `--save-mask` to keep the generated mask. `tools/prep.py` is the lower-level mask -> contours converter.
+If the wallpaper has a prepared **skwd drawing cache** (`~/.cache/skwd-wall-v2/drawing-v1/prepared`), the tool reuses its detailed lineart/depth/subject channels (or generates one with `skwd-wall-draw --device cpu`); otherwise it falls back to the local Depth Anything V2 model. Use `--no-skwd` to force the model, `--no-download` to forbid network, `--save-mask` to keep the mask. `tools/prep.py` is the lower-level mask -> contours converter.
 
 The sidecar goes to `~/.cache/hyprland-xmas/current.json` and is hot-reloaded by the plugin. `wallpaper_mode = "always" | "empty" | "off"`.
 
@@ -48,6 +58,7 @@ hl.config({ plugin = { xmas = {
     fps                 = 30,    -- 10..240
     wind                = 12,    -- px/s, -300..300
     cursor_wind         = 1.0,   -- 0..10, gusts from cursor movement
+    cursor_wind_follow  = true,  -- false: cursor does not change snowfall wind
 
     -- snowdrifts on the lower edges of windows
     drifts              = true,  -- they break off when a window moves or closes
@@ -58,6 +69,7 @@ hl.config({ plugin = { xmas = {
     drift_shade         = "rgb(9aaac6)", -- shaded side
     drift_opacity       = 0.86,  -- 0.1..1
     drift_ambient       = 0.5,   -- 0..1, how much snow on wallpaper and layers takes their light
+    drift_place         = "window", -- window | screen: drifts on lower window edge or monitor bottom
     glint               = 1.0,   -- 0..5, sparkles catching on lying snow; 0 = none
 
     -- snow on wallpaper foreground contours (tools/prep.py makes the sidecar)

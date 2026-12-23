@@ -1,0 +1,3 @@
+#!/bin/sh
+# skwd postProcessing hook: prepare the freshly applied static wallpaper.
+exec "$HOME/.local/bin/xmas-prep" hook "$@"

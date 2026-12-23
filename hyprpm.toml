@@ -6,4 +6,4 @@ authors = ["blackcityskyline"]
 description = "New Year effects"
 authors = ["blackcityskyline"]
 output = "xmas.so"
-build = ["make xmas.so"]
+build = ["make xmas.so", "make install-tool"]

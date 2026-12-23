@@ -4,6 +4,7 @@
 
 #include <array>
 #include <vector>
+#include <string>
 
 #include "flake.hpp"
 
@@ -23,6 +24,8 @@ namespace Drifts {
     // Config shared by other snow surfaces.
     float maxHeight();
     float rate();
+    bool enabled();
+    std::string place(); // "window" or "screen"
     void  spawnLump(float x, float y, float height, int stage = 0);
 
     // Colour and opacity of lying snow, shared by all drift shaders.

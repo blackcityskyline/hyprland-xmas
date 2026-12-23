@@ -44,42 +44,46 @@ def snap_run(run, top, grad, radius):
 def shelves(arr, tol=1.2, grad=None):
     arr = np.asarray(arr, dtype=bool)
     h, w = arr.shape
-    seen = np.zeros_like(arr, dtype=bool)
+    active, chains = [], []
+    step_tol = max(2, round(h * 0.012))
+    for x in range(w):
+        ys = []
+        if arr[0, x]:
+            ys.append(0)
+        col = arr[:, x]
+        ys.extend((np.where(col[1:] & ~col[:-1])[0] + 1).tolist())
+        used = set()
+        nxt = []
+        for ch in active:
+            ly = ch[-1][1]
+            bj, bd = -1, step_tol + 1
+            for j, y in enumerate(ys):
+                if j not in used and abs(y - ly) < bd:
+                    bd, bj = abs(y - ly), j
+            if bj >= 0:
+                used.add(bj)
+                ch.append((x, ys[bj]))
+                nxt.append(ch)
+            else:
+                chains.append(ch)
+        for j, y in enumerate(ys):
+            if j not in used:
+                nxt.append([(x, y)])
+        active = nxt
+    chains.extend(active)
     out = []
-    ys, xs = np.nonzero(arr)
-    for y0, x0 in zip(ys.tolist(), xs.tolist()):
-        if seen[y0, x0]:
+    for ch in chains:
+        if len(ch) < 4 or ch[-1][0] - ch[0][0] < 4:
             continue
-        seen[y0, x0] = True
-        stack = [(y0, x0)]
-        top = {}
-        while stack:
-            y, x = stack.pop()
-            if x not in top or y < top[x]:
-                top[x] = y
-            if y > 0 and arr[y - 1, x] and not seen[y - 1, x]:
-                seen[y - 1, x] = True; stack.append((y - 1, x))
-            if y + 1 < h and arr[y + 1, x] and not seen[y + 1, x]:
-                seen[y + 1, x] = True; stack.append((y + 1, x))
-            if x > 0 and arr[y, x - 1] and not seen[y, x - 1]:
-                seen[y, x - 1] = True; stack.append((y, x - 1))
-            if x + 1 < w and arr[y, x + 1] and not seen[y, x + 1]:
-                seen[y, x + 1] = True; stack.append((y, x + 1))
-        cols = sorted(top)
-        run = []
-        for x in cols + [None]:
-            if x is not None and (not run or x == run[-1] + 1):
-                run.append(x)
-                continue
-            if len(run) >= 4:
-                ys = snap_run(run, top, grad, max(8, round(h * .05))) if grad is not None else [top[x] for x in run]
-                pts = [(x + 0.5, round(float(y), 1) + 0.5) for x, y in zip(run, ys)]
-                pts = simplify(pts, tol)
-                if len(pts) >= 2:
-                    out.append([(round(x / w, 5), round(y / h, 5)) for x, y in pts])
-            run = [x] if x is not None else []
+        if grad is not None:
+            xs = [p[0] for p in ch]
+            top = {x: y for x, y in ch}
+            ys = snap_run(xs, top, grad, max(8, round(h * .05)))
+            ch = list(zip(xs, [round(float(y), 1) for y in ys]))
+        pts = simplify([(x + 0.5, y + 0.5) for x, y in ch], tol)
+        if len(pts) >= 2:
+            out.append([(round(x / w, 5), round(y / h, 5)) for x, y in pts])
     return out
-
 
 def main():
     ap = argparse.ArgumentParser()
@@ -95,6 +99,8 @@ def main():
     ap.add_argument("--threshold", type=int, default=127)
     ap.add_argument("--tol", type=float, default=1.2, help="contour simplification, mask px")
     ap.add_argument("--no-snap", action="store_true", help="do not snap contours to image edges")
+    ap.add_argument("--spots", help="json list of snow spots [x,y,r,w]")
+    ap.add_argument("--field", help="json snow coverage field")
     a = ap.parse_args()
 
     im = Image.open(a.image)
@@ -114,6 +120,10 @@ def main():
     rows = shelves(small, a.tol, grad)
     shelves_json = [{"max": a.max, "points": r} for r in rows]
     body = {"size": [im.width, im.height], "fit": a.fit, "shelves": shelves_json}
+    if a.spots:
+        body["spots"] = json.loads(Path(a.spots).read_text())
+    if a.field:
+        body["snow_field"] = json.loads(Path(a.field).read_text())
 
     cache = Path.home() / ".cache/hyprland-xmas"
     cache.mkdir(parents=True, exist_ok=True)
