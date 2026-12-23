@@ -5,6 +5,7 @@ in vec2        vPos;
 flat in float  vRadius;
 flat in float  vDepth;
 flat in float  vAngle;
+flat in float  vMelt;
 out vec4       color;
 
 void main() {
@@ -16,6 +17,16 @@ void main() {
         a          = 1.0 - smoothstep(r * 0.15, r * 2.1 * arms, l);
     }
     a *= mix(0.45, 0.92, vDepth);
-    color = vec4(vec3(0.92, 0.96, 1.0) * a, a); // premultiplied
+    vec3 rgb = vec3(0.92, 0.96, 1.0);
+    if (vMelt > 0.0) { // turns into a water drop: clearer middle, bright rim and a glint
+        float wet  = smoothstep(0.0, 0.45, vMelt);
+        float body = 1.0 - smoothstep(r * 0.95 - 0.5, r * 0.95 + 0.7, l);
+        float rim  = body * smoothstep(r * 0.3, r * 0.95, l);
+        float glint = 1.0 - smoothstep(r * 0.15, r * 0.45, length(vPos - vec2(-0.3, -0.3) * r));
+        float drop = max(body * 0.35 + rim * 0.5, glint);
+        a          = mix(a, drop, wet) * (1.0 - smoothstep(0.75, 1.0, vMelt));
+        rgb        = mix(rgb, mix(vec3(0.55, 0.78, 1.0), vec3(1.0), glint), wet);
+    }
+    color = vec4(rgb * a, a); // premultiplied
 }
 )GLSL"

@@ -26,7 +26,13 @@ hyprctl plugin unload "$PWD/xmas.so"
 | `speed` | 1.0 | 0–4 |
 | `wind` | 12 px/s | -300–300 |
 | `cursor_wind` | 1.0 | 0–10 |
-| `cursor_push` | 90 px | 0–400 |
+| `cursor_push` | 90 px | 0–400, only with `melt` off |
+| `melt` | true | the cursor catches flakes and they melt on it |
+| `melt_time` | 0.9 s | 0.2–5 |
+| `melt_radius` | 10 px | 2–60 |
+| `spin` | true | swirl the cursor to speed up the snow |
+| `spin_turns` | 3 | circles needed, 1–10 |
+| `spin_boost` | 4 | fall speed at full swirl, 1–10 |
 | `fps` | 30 | 10–240 |
 | `garland` | true | one garland over the tiled windows |
 | `garland_borders` | true | true: only windows with compositor borders; false: regardless of borders |

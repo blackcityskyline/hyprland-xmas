@@ -25,6 +25,7 @@
 #include <hyprland/src/state/MonitorState.hpp>
 
 #include "garland.hpp"
+#include "spin.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -37,14 +38,14 @@ namespace {
     HANDLE g_handle = nullptr;
 
     struct {
-        SP<Config::Values::CBoolValue>  enabled, snow, pauseFullscreen, fullRedraw;
-        SP<Config::Values::CFloatValue> density, size, speed, wind, cursorWind, cursorPush;
+        SP<Config::Values::CBoolValue>  enabled, snow, pauseFullscreen, fullRedraw, melt, spin;
+        SP<Config::Values::CFloatValue> density, size, speed, wind, cursorWind, cursorPush, meltTime, meltRadius, spinTurns, spinBoost;
         SP<Config::Values::CIntValue>   fps;
     } g_cfg;
 
     // What the GPU gets per flake, in monitor pixels.
     struct SInstance {
-        float x, y, radius, depth, angle;
+        float x, y, radius, depth, angle, melt;
     };
 
     // Simulation state, in monitor-local logical coordinates.
@@ -52,6 +53,8 @@ namespace {
         float     x, y, depth, variance, phase;
         CBox      box; // area covered by the last drawn position
         SInstance drawn;
+        float     melt = -1;       // < 0: still falling, else how far it has melted on the cursor
+        float     holdX = 0, holdY = 0; // where on the cursor it was caught
     };
 
     std::unordered_map<int64_t, std::vector<SFlake>> g_flakes; // by monitor id
@@ -62,6 +65,9 @@ namespace {
         std::chrono::steady_clock::time_point start, last;
         float                                 windSpeed = 0.F, gust = 0.F;
         double                                lastCursorX = 0;
+        Vector2D                              lastCursor;
+        CSpin                                 spin;
+        float                                 boost = 0; // 0..1, from swirling the cursor
         SP<CEventLoopTimer>                   timer;
         CHyprSignalListener                   stage;
         SP<IPC::Socket1::SCommand>            command;
@@ -152,7 +158,7 @@ namespace {
     void pointAttributes(size_t first) {
         const auto base = first * sizeof(SInstance);
         glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(SInstance), reinterpret_cast<void*>(base));
-        glVertexAttribPointer(1, 1, GL_FLOAT, GL_FALSE, sizeof(SInstance), reinterpret_cast<void*>(base + offsetof(SInstance, angle)));
+        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(SInstance), reinterpret_cast<void*>(base + offsetof(SInstance, angle)));
     }
 
     class CSnowPassElement : public IPassElement {
@@ -273,28 +279,59 @@ namespace {
             flakes.push_back(spawn(random01() * w, random01() * h));
 
         const auto  cursor = g_pInputManager->getMouseCoordsInternal() - mon->m_position;
-        const float push   = g_cfg.cursorPush->value();
-        const float speed  = g_cfg.speed->value();
+        const bool  melt   = g_cfg.melt->value();
+        const float push   = melt ? 0.F : g_cfg.cursorPush->value(); // flakes that flee can't be caught
+        const float speed  = g_cfg.speed->value() * (1.F + g_state.boost * (g_cfg.spinBoost->value() - 1.F));
+        const float reach  = g_cfg.meltRadius->value();
+        const float meltIn = g_cfg.meltTime->value();
+
+        // the path the cursor took since the last tick, so that a quick swipe still catches
+        auto sweep = g_state.lastCursor - g_pInputManager->getMouseCoordsInternal();
+        if (std::hypot(sweep.x, sweep.y) > 250)
+            sweep = {};
 
         // Many small rects cost CPU (the compositor redraws every surface once per rect),
         // one full rect costs GPU. Which is cheaper depends on the machine.
         const bool full = g_cfg.fullRedraw->value();
 
         for (auto& f : flakes) {
-            const float radius = (1.1F + 3.1F * f.depth) * (0.7F + 0.6F * f.variance) * g_cfg.size->value();
+            float radius = (1.1F + 3.1F * f.depth) * (0.7F + 0.6F * f.variance) * g_cfg.size->value();
+            float x, y;
 
-            f.y += (22.F + 48.F * f.depth) * speed * dt;
-            f.x += g_state.windSpeed * (0.35F + 0.65F * f.depth) * dt;
-            f.x = std::fmod(f.x + w, w);
-            if (f.y > h + 12.F)
+            if (f.melt >= 0)
+                f.melt += dt / meltIn;
+            else {
+                f.y += (22.F + 48.F * f.depth) * speed * dt;
+                f.x += g_state.windSpeed * (0.35F + 0.65F * f.depth) * dt;
+                f.x = std::fmod(f.x + w, w);
+            }
+            if (f.y > h + 12.F || f.melt >= 1.F)
             {
                 const CBox old = f.box;
                 f              = spawn(random01() * w, -12.F);
                 f.box          = old;
             }
 
-            float x = f.x + std::sin(time * (0.4F + f.variance) + f.phase) * (6.F + 14.F * f.depth);
-            float y = f.y;
+            if (f.melt < 0) {
+                x = f.x + std::sin(time * (0.4F + f.variance) + f.phase) * (6.F + 14.F * f.depth);
+                y = f.y;
+                if (melt) { // distance to the swept segment
+                    const float sx = sweep.x, sy = sweep.y, len2 = sx * sx + sy * sy;
+                    const float t  = len2 > 0 ? std::clamp(static_cast<float>(((x - cursor.x) * sx + (y - cursor.y) * sy) / len2), 0.F, 1.F) : 0.F;
+                    if (std::hypot(x - cursor.x - sx * t, y - cursor.y - sy * t) < reach + radius) {
+                        f.melt  = 0;
+                        f.holdX = std::clamp(static_cast<float>(x - cursor.x), -8.F, 8.F);
+                        f.holdY = std::clamp(static_cast<float>(y - cursor.y), -8.F, 8.F);
+                    }
+                }
+            }
+            if (f.melt >= 0) { // caught: rides on the cursor and shrinks, sliding down like a drop
+                x = cursor.x + f.holdX;
+                y = cursor.y + f.holdY + f.melt * f.melt * 10.F;
+                radius *= 1.F + 0.35F * std::sin(std::min(f.melt * 4.F, 1.F) * 3.14159F) - 0.7F * f.melt;
+                f.x = x;
+                f.y = y;
+            }
 
             if (push > 0.F) { // flakes bend around the cursor
                 const float dx = x - cursor.x, dy = y - cursor.y;
@@ -321,7 +358,7 @@ namespace {
             }
 
             f.box   = box;
-            f.drawn = {x * scale, y * scale, radius * scale, f.depth, time * (f.variance - 0.5F) * 0.8F + f.phase};
+            f.drawn = {x * scale, y * scale, radius * scale, f.depth, time * (f.variance - 0.5F) * 0.8F + f.phase, std::max(f.melt, 0.F)};
         }
 
         if (full)
@@ -339,10 +376,13 @@ namespace {
             if (dt * 1000 >= snowStep - 4) {
                 g_state.last = now;
                 stepWind(std::min(dt, 0.1F));
+                const auto cursor = g_pInputManager->getMouseCoordsInternal();
+                g_state.boost     = g_cfg.spin->value() ? g_state.spin.update(cursor.x, cursor.y, std::min(dt, 0.1F), g_cfg.spinTurns->value()) : 0.F;
                 for (const auto& mon : State::monitorState()->monitors()) {
                     if (visibleOn(mon))
                         stepFlakes(mon, std::min(dt, 0.1F), time);
                 }
+                g_state.lastCursor = cursor;
             }
         }
 
@@ -376,7 +416,13 @@ namespace {
         addValue(g_cfg.speed = makeShared<CFloatValue>("plugin:xmas:speed", "fall speed", 1.F, SFloatValueOptions{.min = 0.F, .max = 4.F}));
         addValue(g_cfg.wind = makeShared<CFloatValue>("plugin:xmas:wind", "constant wind, px/s", 12.F, SFloatValueOptions{.min = -300.F, .max = 300.F}));
         addValue(g_cfg.cursorWind = makeShared<CFloatValue>("plugin:xmas:cursor_wind", "cursor gust strength", 1.F, SFloatValueOptions{.min = 0.F, .max = 10.F}));
-        addValue(g_cfg.cursorPush = makeShared<CFloatValue>("plugin:xmas:cursor_push", "cursor push radius, px", 90.F, SFloatValueOptions{.min = 0.F, .max = 400.F}));
+        addValue(g_cfg.cursorPush = makeShared<CFloatValue>("plugin:xmas:cursor_push", "cursor push radius, px (only with melt off)", 90.F, SFloatValueOptions{.min = 0.F, .max = 400.F}));
+        addValue(g_cfg.melt = makeShared<CBoolValue>("plugin:xmas:melt", "flakes are caught by the cursor and melt", true));
+        addValue(g_cfg.meltTime = makeShared<CFloatValue>("plugin:xmas:melt_time", "seconds to melt", 0.9F, SFloatValueOptions{.min = 0.2F, .max = 5.F}));
+        addValue(g_cfg.meltRadius = makeShared<CFloatValue>("plugin:xmas:melt_radius", "catch radius around the cursor, px", 10.F, SFloatValueOptions{.min = 2.F, .max = 60.F}));
+        addValue(g_cfg.spin = makeShared<CBoolValue>("plugin:xmas:spin", "swirling the cursor speeds up the snow", true));
+        addValue(g_cfg.spinTurns = makeShared<CFloatValue>("plugin:xmas:spin_turns", "circles needed to start", 3.F, SFloatValueOptions{.min = 1.F, .max = 10.F}));
+        addValue(g_cfg.spinBoost = makeShared<CFloatValue>("plugin:xmas:spin_boost", "fall speed at full swirl, times", 4.F, SFloatValueOptions{.min = 1.F, .max = 10.F}));
         addValue(g_cfg.fps = makeShared<CIntValue>("plugin:xmas:fps", "animation frame rate", 30, SIntValueOptions{.min = 10, .max = 240}));
     }
 }
@@ -430,7 +476,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                                                           });
     HyprlandAPI::addLuaFunction(handle, "xmas", "toggle", luaToggle);
 
-    return {"xmas", "New Year effects", "blackcityskyline", "0.3"};
+    return {"xmas", "New Year effects", "blackcityskyline", "0.4"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
