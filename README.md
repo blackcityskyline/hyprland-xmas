@@ -15,13 +15,18 @@ hyprctl plugin unload "$PWD/xmas.so"
 
 ## Wallpaper snow
 
-Flat wallpaper foreground contours come from a sidecar JSON. Prepare it from the wallpaper and a foreground mask:
+Prepare a flat wallpaper (depth model, local offline inference):
 
 ```sh
-python3 tools/prep.py wallpaper.png --mask foreground-mask.png
-# or from a depth map (white = near), per-monitor and fit mode:
-python3 tools/prep.py wallpaper.png --depth depth.png --fit cover --output LVDS-1
+tools/xmas-prep wallpaper.png
+# tune foreground cutoff / monitor / fit:
+tools/xmas-prep wallpaper.png --threshold 0.45 --fit cover --output LVDS-1
+# skip the model and use your own mask or depth map:
+tools/xmas-prep wallpaper.png --mask fg.png
+tools/xmas-prep wallpaper.png --depth depth.png --depth-cutoff 0.5
 ```
+
+The first run creates a small Python venv and downloads Depth Anything V2 (99 MB) into `~/.cache/hyprland-xmas/`. Use `--no-download` to forbid network, `--save-mask` to keep the generated mask. `tools/prep.py` is the lower-level mask -> contours converter.
 
 The sidecar goes to `~/.cache/hyprland-xmas/current.json` and is hot-reloaded by the plugin. `wallpaper_mode = "always" | "empty" | "off"`.
 

@@ -24,7 +24,24 @@ def simplify(pts, tol=1.2):
     return simplify(pts[: idx + 1], tol)[:-1] + simplify(pts[idx:], tol)
 
 
-def shelves(arr, tol=1.2):
+def snap_run(run, top, grad, radius):
+    H = grad.shape[0]
+    ys = []
+    for x in run:
+        y0 = top[x]
+        lo, hi = max(1, y0 - radius), min(H - 1, y0 + 3)
+        if y0 < 0 or hi <= lo:
+            ys.append(float(y0)); continue
+        yy = np.arange(lo, hi + 1)
+        score = grad[lo:hi + 1, x] - 0.001 * np.maximum(0, y0 - yy)
+        j = int(np.argmax(score))
+        ys.append(float(lo + j if score[j] > 0.08 else y0))
+    a = np.array(ys)
+    med = np.array([np.median(a[max(0, i - 3):min(len(a), i + 4)]) for i in range(len(a))])
+    k = 2
+    return np.array([med[max(0, i - k):min(len(a), i + k + 1)].mean() for i in range(len(med))])
+
+def shelves(arr, tol=1.2, grad=None):
     arr = np.asarray(arr, dtype=bool)
     h, w = arr.shape
     seen = np.zeros_like(arr, dtype=bool)
@@ -55,7 +72,8 @@ def shelves(arr, tol=1.2):
                 run.append(x)
                 continue
             if len(run) >= 4:
-                pts = [(x + 0.5, top[x] + 0.5) for x in run]
+                ys = snap_run(run, top, grad, max(8, round(h * .05))) if grad is not None else [top[x] for x in run]
+                pts = [(x + 0.5, round(float(y), 1) + 0.5) for x, y in zip(run, ys)]
                 pts = simplify(pts, tol)
                 if len(pts) >= 2:
                     out.append([(round(x / w, 5), round(y / h, 5)) for x, y in pts])
@@ -76,6 +94,7 @@ def main():
     ap.add_argument("--max", type=float, default=18, help="max snow height, logical px")
     ap.add_argument("--threshold", type=int, default=127)
     ap.add_argument("--tol", type=float, default=1.2, help="contour simplification, mask px")
+    ap.add_argument("--no-snap", action="store_true", help="do not snap contours to image edges")
     a = ap.parse_args()
 
     im = Image.open(a.image)
@@ -87,7 +106,12 @@ def main():
     else:
         d = Image.open(a.depth).convert("L").resize((w, h), Image.Resampling.LANCZOS)
         small = np.asarray(d) >= max(1, min(255, round(a.depth_cutoff * 255)))
-    rows = shelves(small, a.tol)
+    grad = None
+    if not a.no_snap:
+        rgb = np.asarray(im.resize((w, h), Image.Resampling.LANCZOS).convert("RGB"), dtype=np.float32) / 255.0
+        grad = np.zeros((h, w), dtype=np.float32)
+        grad[1:] = np.linalg.norm(rgb[1:] - rgb[:-1], axis=2)
+    rows = shelves(small, a.tol, grad)
     shelves_json = [{"max": a.max, "points": r} for r in rows]
     body = {"size": [im.width, im.height], "fit": a.fit, "shelves": shelves_json}
 

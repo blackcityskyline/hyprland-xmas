@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""Prepare a flat wallpaper for the xmas plugin: depth model -> foreground mask -> snow shelves."""
+import argparse, hashlib, os, shutil, subprocess, sys, tempfile, urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CACHE = Path.home() / ".cache/hyprland-xmas"
+MODELS = {
+    "small": ("depth-anything-v2-small", 99060839, "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c"),
+    "base": ("depth-anything-v2-base", 388917010, "dab40f67d5ead5e0ed52acfae41a717a708b02bc57f6cb761c5de828f26a7289"),
+    "large": ("depth-anything-v2-large", 1336922232, "a93aa89b5e92e30e0afbe0f7c3ec692b35cfca791ae9004a190fb0ca2010e905"),
+}
+
+
+def fail(msg):
+    print(f"xmas-prep: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def ensure_runtime(no_download):
+    try:
+        import onnxruntime  # noqa: F401
+        import numpy  # noqa: F401
+        from PIL import Image  # noqa: F401
+        return
+    except ImportError:
+        pass
+    venv = CACHE / "venv"
+    py = venv / "bin/python"
+    if py.is_file() and subprocess.run([str(py), "-c", "import onnxruntime, numpy, PIL"], capture_output=True).returncode == 0:
+        os.execve(str(py), [str(py), str(Path(__file__).resolve())] + sys.argv[1:], dict(os.environ, XMAS_PREP_VENV="1"))
+    if no_download:
+        fail("python onnxruntime/numpy/pillow missing and --no-download is set")
+    if os.environ.get("XMAS_PREP_VENV"):
+        fail("python venv runtime is still incomplete")
+    if not py.is_file():
+        print("creating runtime venv ...", file=sys.stderr)
+        subprocess.check_call([sys.executable, "-m", "venv", "--system-site-packages", str(venv)])
+    subprocess.check_call([str(py), "-m", "pip", "install", "-q", "onnxruntime", "numpy", "pillow"])
+    env = dict(os.environ, XMAS_PREP_VENV="1")
+    os.execve(str(py), [str(py), str(Path(__file__).resolve())] + sys.argv[1:], env)
+
+
+def model_path(name, no_download):
+    dirname, size, sha = MODELS[name]
+    old = CACHE / "depthscape/models" / dirname / "model.onnx"
+    dest = CACHE / "models" / dirname / "model.onnx"
+    if dest.is_file():
+        return dest
+    if old.is_file():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(old), str(dest))
+        return dest
+    if no_download:
+        fail(f"model {name} missing in {dest} and --no-download is set")
+    url = f"https://huggingface.co/onnx-community/{dirname}/resolve/main/onnx/model.onnx?download=true"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(".tmp")
+    print(f"downloading {name} depth model ({size // 1000000} MB) ...", file=sys.stderr)
+    with urllib.request.urlopen(url, timeout=300) as r, open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f)
+    got = hashlib.sha256(tmp.read_bytes()).hexdigest()
+    if got != sha:
+        tmp.unlink(missing_ok=True)
+        fail("model checksum mismatch")
+    tmp.replace(dest)
+    return dest
+
+
+def box_mean(a, r):
+    import numpy as np
+    h, w = a.shape
+    p = np.pad(a, r, mode="edge")
+    s = np.zeros((p.shape[0] + 1, p.shape[1] + 1), dtype=np.float64)
+    s[1:, 1:] = p.cumsum(0).cumsum(1)
+    n = (2 * r + 1) ** 2
+    return ((s[2 * r + 1:, 2 * r + 1:] - s[:h, 2 * r + 1:] - s[2 * r + 1:, :w] + s[:h, :w]) / n).astype(np.float32)
+
+
+def guided_filter(guide, depth, r=8, eps=0.001):
+    import numpy as np
+    mI, mP = box_mean(guide, r), box_mean(depth, r)
+    cov = box_mean(guide * depth, r) - mI * mP
+    var = box_mean(guide * guide, r) - mI * mI
+    a = cov / (var + eps)
+    b = mP - a * mI
+    return np.clip(box_mean(a, r) * guide + box_mean(b, r), 0.0, 1.0)
+
+
+def depth_to_mask(image, model, threshold, max_dimension):
+    import numpy as np
+    import onnxruntime as ort
+    from PIL import Image, ImageFilter
+    im = Image.open(image).convert("RGB")
+    if max_dimension and max(im.size) > max_dimension:
+        sc = max_dimension / max(im.size)
+        im = im.resize((max(1, round(im.width * sc)), max(1, round(im.height * sc))), Image.Resampling.LANCZOS)
+    w, h = im.size
+    sc = max(518 / w, 518 / h)
+    iw = max(518, round(w * sc / 14) * 14)
+    ih = max(518, round(h * sc / 14) * 14)
+    rgb = np.asarray(im.resize((iw, ih), Image.Resampling.BICUBIC), dtype=np.float32) / 255.0
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    inp = ((rgb - mean) / std).transpose(2, 0, 1)[None].astype(np.float32)
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = min(8, os.cpu_count() or 4)
+    sess = ort.InferenceSession(str(model), so, providers=["CPUExecutionProvider"])
+    out = sess.run(None, {sess.get_inputs()[0].name: inp})[0][0]
+    out = np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
+    lo, hi = float(out.min()), float(out.max())
+    d = (out - lo) / (hi - lo) if hi > lo else np.full_like(out, 0.5)
+    d = np.asarray(Image.fromarray(d.astype(np.float32), mode="F").resize((w, h), Image.Resampling.BICUBIC))
+    guide = np.asarray(im.convert("L"), dtype=np.float32) / 255.0
+    d = guided_filter(guide, np.clip(d, 0.0, 1.0))
+    mask = Image.fromarray(np.where(d >= threshold, 255, 0).astype(np.uint8), mode="L")
+    mask = mask.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(3)) # drop 1px depth/guide spikes
+    print(f"depth: {iw}x{ih} -> mask {w}x{h}, threshold {threshold}", file=sys.stderr)
+    return mask
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="xmas-prep", description="Prepare a flat wallpaper for Hyprland xmas snow")
+    ap.add_argument("image")
+    ap.add_argument("--mask", help="skip depth, use this foreground mask (white = foreground)")
+    ap.add_argument("--depth", help="skip model, use this depth image (white = near)")
+    ap.add_argument("--depth-cutoff", type=float, default=0.5, help="cutoff for --depth, 0..1")
+    ap.add_argument("--threshold", type=float, default=0.45, help="depth foreground threshold, 0..1")
+    ap.add_argument("--model", default="small", choices=list(MODELS), help="Depth Anything V2 model")
+    ap.add_argument("--max-dimension", type=int, default=1280, help="cap wallpaper long edge before inference")
+    ap.add_argument("--fit", default="cover", choices=["cover", "fill", "contain", "fit", "stretch", "center"])
+    ap.add_argument("--output", help="monitor name for a per-output sidecar entry")
+    ap.add_argument("--out", help="sidecar output path (default ~/.cache/hyprland-xmas/current.json)")
+    ap.add_argument("--max", type=float, default=18, help="max snow height, logical px")
+    ap.add_argument("--tol", type=float, default=1.2, help="contour simplification tolerance")
+    ap.add_argument("--save-mask", help="also save the generated foreground mask PNG")
+    ap.add_argument("--no-download", action="store_true", help="never download runtime/model")
+    a = ap.parse_args()
+
+    image = Path(a.image).expanduser().resolve()
+    if not image.is_file():
+        fail(f"no such image: {image}")
+
+    low = HERE / "prep.py"
+    common = [sys.executable, str(low), str(image), "--fit", a.fit, "--max", str(a.max), "--tol", str(a.tol)]
+    if a.out:
+        common += ["--out", a.out]
+    if a.output:
+        common += ["--output", a.output]
+
+    if a.mask or a.depth:
+        if a.mask:
+            common += ["--mask", str(Path(a.mask).expanduser())]
+        else:
+            common += ["--depth", str(Path(a.depth).expanduser()), "--depth-cutoff", str(a.depth_cutoff)]
+        raise SystemExit(subprocess.call(common))
+
+    ensure_runtime(a.no_download)
+    model = model_path(a.model, a.no_download)
+    mask = depth_to_mask(image, model, a.threshold, a.max_dimension)
+    if a.save_mask:
+        mask.save(a.save_mask)
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        tmp = tf.name
+    try:
+        mask.save(tmp)
+        common += ["--mask", tmp]
+        raise SystemExit(subprocess.call(common))
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()
