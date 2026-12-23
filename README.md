@@ -1,6 +1,6 @@
 # hyprland-xmas
 
-New Year effects plugin for Hyprland 0.57 (C++ and OpenGL). Current stage: falling snow with parallax and cursor wind, and one garland strung through the gaps of the tiled layout.
+New Year effects plugin for Hyprland 0.57 (C++ and OpenGL). Current stage: falling snow with parallax and cursor wind, drifts on window edges, and one garland strung through the gaps of the tiled layout.
 
 ## Try it
 
@@ -31,6 +31,12 @@ hl.config({ plugin = { xmas = {
     fps                 = 30,    -- 10..240
     wind                = 12,    -- px/s, -300..300
     cursor_wind         = 1.0,   -- 0..10, gusts from cursor movement
+
+    -- snowdrifts on the lower edges of windows
+    drifts              = true,  -- they break off when a window moves or closes
+    drift_max           = 16,    -- px, 4..60
+    drift_rate          = 1.0,   -- 0..20, how fast they grow
+    shovel              = true,  -- the cursor ploughs them
 
     -- cursor
     melt                = true,  -- catch flakes, they melt on the cursor
