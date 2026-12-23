@@ -25,6 +25,7 @@
 #include <hyprland/src/state/MonitorState.hpp>
 
 #include "drifts.hpp"
+#include "glints.hpp"
 #include "flake.hpp"
 #include "garland.hpp"
 #include "surfaces.hpp"
@@ -95,6 +96,14 @@ namespace {
 #include "curve.frag"
         ;
 
+    const char* GLINT_VERT =
+#include "glint.vert"
+        ;
+
+    const char* GLINT_FRAG =
+#include "glint.frag"
+        ;
+
     constexpr const char* DRIFT_VERT =
 #include "drift.vert"
         ;
@@ -157,6 +166,7 @@ namespace {
         Garland::initGL(link(PRIM_VERT, PRIM_FRAG));
         Drifts::initGL(link(DRIFT_VERT, DRIFT_FRAG));
         Surfaces::initGL(link(CURVE_VERT, CURVE_FRAG));
+        Glints::initGL(link(GLINT_VERT, GLINT_FRAG));
         GLint prevVao = 0, prevBuffer = 0;
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
         glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
@@ -418,10 +428,12 @@ namespace {
                 g_state.lastCursor = cursor;
                 Drifts::step(std::min(dt, 0.1F), cursor);
                 Surfaces::step(std::min(dt, 0.1F), cursor);
+                Glints::step(std::min(dt, 0.1F));
             }
         } else {
             Drifts::clear();
             Surfaces::clear();
+            Glints::clear();
         }
 
         const int garlandStep = Garland::tick(time, master());
@@ -481,6 +493,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     Garland::initConfig(handle);
     Drifts::initConfig(handle);
     Surfaces::initConfig(handle);
+    Glints::initConfig(handle);
     initGL();
 
     g_state.start = g_state.last = std::chrono::steady_clock::now();
@@ -536,7 +549,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                                                           });
     HyprlandAPI::addLuaFunction(handle, "xmas", "toggle", luaToggle);
 
-    return {"xmas", "New Year effects", "blackcityskyline", "1.0"};
+    return {"xmas", "New Year effects", "blackcityskyline", "1.1"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
@@ -549,6 +562,7 @@ APICALL EXPORT void PLUGIN_EXIT() {
     Garland::exitGL();
     Drifts::exitGL();
     Surfaces::exitGL();
+    Glints::exitGL();
     glDeleteProgram(g_state.program);
     glDeleteVertexArrays(1, &g_state.vao);
     glDeleteBuffers(1, &g_state.vbo);

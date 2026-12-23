@@ -58,6 +58,7 @@ hl.config({ plugin = { xmas = {
     drift_shade         = "rgb(9aaac6)", -- shaded side
     drift_opacity       = 0.86,  -- 0.1..1
     drift_ambient       = 0.5,   -- 0..1, how much snow on wallpaper and layers takes their light
+    glint               = 1.0,   -- 0..5, sparkles catching on lying snow; 0 = none
 
     -- snow on wallpaper foreground contours (tools/prep.py makes the sidecar)
     wallpaper_mode      = "always", -- "always" | "empty" | "off"

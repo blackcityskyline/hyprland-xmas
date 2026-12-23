@@ -1,5 +1,6 @@
 #include "surfaces.hpp"
 #include "curve.hpp"
+#include "glints.hpp"
 #include "smooth.hpp"
 #include "drifts.hpp"
 
@@ -51,6 +52,7 @@ namespace {
         float                  still   = 0;
         float                  spillAcc = 0;
         uint32_t               version = 0;
+        uint64_t               glintId = 0;
         std::array<float, 3>   amb{1, 1, 1}; // scene colour around the contour
         std::chrono::steady_clock::time_point ambAt{};
     };
@@ -168,7 +170,16 @@ namespace {
             g_pHyprRenderer->damageBox(s.box);
     }
 
+    // Shelves move around in their vector, so their sparkles go by a number.
+    uint64_t glintId(SShelf& s) {
+        static uint64_t next = 0;
+        if (!s.glintId)
+            s.glintId = (1ULL << 63) | ++next;
+        return s.glintId;
+    }
+
     void shedShelf(SShelf& s) {
+        Glints::forget(glintId(s));
         std::vector<CCurvePile::SSpill> spills;
         s.pile.shed(spills);
         for (const auto& sp : spills)
@@ -780,6 +791,9 @@ namespace {
             glBindVertexArray(prevVao);
             glBindBuffer(GL_ARRAY_BUFFER, prevBuffer);
             glUseProgram(prevProgram);
+            for (const auto& s : g.shelves)
+                if (s.visible && s.kind == m_stage && s.mon.lock() == mon)
+                    Glints::draw(ctx, mon, s.glintId);
             return {};
         }
 
@@ -921,6 +935,7 @@ namespace Surfaces {
                     if (!changed)
                         continue;
                     s.dirty = true;
+                    Glints::forget(glintId(s), cursor.x, 18 + std::abs(moved.x));
                     for (const auto& sp : spills) {
                         s.spillAcc += sp.h;
                         if (s.spillAcc >= 1.2F) {
@@ -933,6 +948,17 @@ namespace Surfaces {
         }
 
         for (auto& s : g.shelves) {
+            if (s.visible && s.pile.area() > 0) {
+                const auto& p = s.pile.points();
+                const auto& h = s.pile.heights();
+                Glints::sprinkle(glintId(s), p.size() * CCurvePile::COL, dt, [&p, &h](float& x, float& y) {
+                    const size_t i  = std::min(static_cast<size_t>(rand() % std::max<size_t>(p.size(), 1)), p.size() - 1);
+                    const float  in = h[i] * (0.35F + 0.5F * (rand() % 100) / 100.F);
+                    x               = p[i].x + p[i].nx * in;
+                    y               = p[i].y + p[i].ny * in;
+                    return h[i] > 2.5F;
+                });
+            }
             if (s.dirty) {
                 damageShelf(s);
                 s.dirty = false;

@@ -1,4 +1,5 @@
 #include "drifts.hpp"
+#include "glints.hpp"
 #include "pile.hpp"
 #include "smooth.hpp"
 
@@ -93,7 +94,12 @@ namespace {
             g.grains.push_back({x, y, vx, vy, radius, 0, life, area, ledge, stage});
     }
 
+    uint64_t glintId(const void* key) {
+        return reinterpret_cast<uintptr_t>(key);
+    }
+
     void shed(const void* key, SLedge& l) {
+        Glints::forget(glintId(key));
         std::erase_if(g.settling, [key](const SSettling& f) { return f.ledge == key; });
         if (l.pile.area() <= 0)
             return;
@@ -130,6 +136,7 @@ namespace {
             if (cut <= 0)
                 continue;
             l.dirty = true;
+            Glints::forget(glintId(key), l.box.x + at, 18);
 
             const float spilled = l.pile.push(at, dir, cut * (1 - spray));
             for (float a = cut * spray; a > 0; a -= 6) {
@@ -255,6 +262,7 @@ namespace {
             glBindVertexArray(prevVao);
             glBindBuffer(GL_ARRAY_BUFFER, prevBuffer);
             glUseProgram(prevProgram);
+            Glints::draw(ctx, mon, glintId(m_key), offset);
             return {};
         }
 
@@ -386,6 +394,13 @@ namespace Drifts {
         for (auto& [key, l] : g.ledges) {
             if (!l.visible)
                 continue;
+            const auto& ledge = l;
+            Glints::sprinkle(glintId(key), ledge.box.w, dt, [&ledge](float& x, float& y) {
+                const float at = random01() * ledge.box.w, h = ledge.pile.height(at);
+                x              = ledge.box.x + at;
+                y              = ledge.box.y + ledge.box.h - h * (0.35F + 0.5F * random01());
+                return h > 2.5F;
+            });
             l.dirty |= l.pile.slump(); // a fresh heap keeps crumbling for a moment
             if (l.dirty)
                 g_pHyprRenderer->damageBox(reachOf(l));
