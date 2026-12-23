@@ -334,7 +334,7 @@ namespace {
                 f.x += g_state.windSpeed * (0.35F + 0.65F * f.depth) * dt;
                 f.x = std::fmod(f.x + w, w);
                 const float sway = std::sin(time * (0.4F + f.variance) + f.phase) * (6.F + 14.F * f.depth);
-                if (Drifts::land(mon->m_position.x + f.x + sway, mon->m_position.y + from, mon->m_position.y + f.y, radius) ||
+                if (Drifts::land(mon->m_position.x + f.x + sway, mon->m_position.y + from, mon->m_position.y + f.y, radius, f.depth) ||
                     Surfaces::land(mon->m_position.x + f.x + sway, mon->m_position.y + from, mon->m_position.y + f.y, radius))
                     f.y = h + 100.F; // spent: it starts again from the sky
             }
@@ -536,7 +536,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                                                           });
     HyprlandAPI::addLuaFunction(handle, "xmas", "toggle", luaToggle);
 
-    return {"xmas", "New Year effects", "blackcityskyline", "0.9"};
+    return {"xmas", "New Year effects", "blackcityskyline", "1.0"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {

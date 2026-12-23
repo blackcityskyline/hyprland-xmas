@@ -9,14 +9,16 @@ flat in float  vMelt;
 out vec4       color;
 
 void main() {
-    float l = length(vPos);
-    float r = vRadius;
+    float squash = max(-vMelt, 0.0); // lying on a drift: flattens and fades into it
+    float l      = length(vPos * vec2(1.0 - 0.2 * squash, 1.0 + 1.6 * squash));
+    float r      = vRadius;
     float a = 1.0 - smoothstep(r * 0.35, r * 1.25, l);
     if (vDepth > 0.8) { // near flakes get six soft arms
-        float arms = 0.82 + 0.18 * abs(cos((atan(vPos.y, vPos.x) + vAngle) * 3.0));
+        float arms = 0.82 + 0.18 * abs(cos((atan(vPos.y, vPos.x + 0.0001) + vAngle) * 3.0));
         a          = 1.0 - smoothstep(r * 0.15, r * 2.1 * arms, l);
     }
     a *= mix(0.45, 0.92, vDepth);
+    a *= 1.0 - smoothstep(0.55, 1.0, squash);
     vec3 rgb = vec3(0.92, 0.96, 1.0);
     if (vMelt > 0.0) { // turns into a water drop: clearer middle, bright rim and a glint
         float wet  = smoothstep(0.0, 0.45, vMelt);

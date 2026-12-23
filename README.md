@@ -54,6 +54,10 @@ hl.config({ plugin = { xmas = {
     drift_max           = 16,    -- px, 4..60
     drift_rate          = 1.0,   -- 0..20, how fast they grow
     shovel              = true,  -- the cursor ploughs them
+    drift_color         = "rgb(dce3ee)", -- lit side of lying snow
+    drift_shade         = "rgb(9aaac6)", -- shaded side
+    drift_opacity       = 0.86,  -- 0.1..1
+    drift_ambient       = 0.5,   -- 0..1, how much snow on wallpaper and layers takes their light
 
     -- snow on wallpaper foreground contours (tools/prep.py makes the sidecar)
     wallpaper_mode      = "always", -- "always" | "empty" | "off"

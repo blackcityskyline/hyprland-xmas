@@ -1,5 +1,6 @@
 #include "surfaces.hpp"
 #include "curve.hpp"
+#include "smooth.hpp"
 #include "drifts.hpp"
 
 #include <chrono>
@@ -50,12 +51,15 @@ namespace {
         float                  still   = 0;
         float                  spillAcc = 0;
         uint32_t               version = 0;
+        std::array<float, 3>   amb{1, 1, 1}; // scene colour around the contour
+        std::chrono::steady_clock::time_point ambAt{};
     };
 
     struct SSeg {
         float x0, y0, nx0, ny0;
         float x1, y1, nx1, ny1;
         float h0, h1;
+        float r, g, b;
     };
 
     struct SAlpha {
@@ -680,6 +684,45 @@ namespace {
         }
     }
 
+    // Reads a few pixels under and behind the shelf, so the snow can take their light.
+    // Only what has just been repainted is read: that is the picture without our snow.
+    void sampleAmbient(SShelf& s, PHLMONITOR mon, const CRegion& damage) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - s.ambAt < std::chrono::seconds(10))
+            return;
+        const auto& p = s.pile.points();
+        GLint       drawFb = 0, readFb = 0;
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFb);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFb);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, drawFb);
+        while (glGetError() != GL_NO_ERROR) {}
+
+        std::array<float, 3> sum{};
+        int                  count = 0;
+        const size_t         step  = std::max<size_t>(1, p.size() / 8);
+        for (size_t i = step / 2; i < p.size(); i += step) {
+            for (const float off : {-6.F, s.pile.maxHeight() + 4}) {
+                const Vector2D at{std::floor((p[i].x + p[i].nx * off - mon->m_position.x) * mon->m_scale),
+                                  std::floor((p[i].y + p[i].ny * off - mon->m_position.y) * mon->m_scale)};
+                if (at.x < 0 || at.y < 0 || at.x >= mon->m_pixelSize.x || at.y >= mon->m_pixelSize.y || !damage.containsPoint(at))
+                    continue;
+                uint8_t px[4] = {};
+                glReadPixels(at.x, at.y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                if (glGetError() != GL_NO_ERROR)
+                    continue;
+                for (int c = 0; c < 3; ++c)
+                    sum[c] += px[c] / 255.F;
+                ++count;
+            }
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, readFb);
+        if (count < 4)
+            return;
+        for (int c = 0; c < 3; ++c)
+            s.amb[c] = sum[c] / count;
+        s.ambAt = now;
+    }
+
     class CShelfPassElement : public IPassElement {
       public:
         explicit CShelfPassElement(int stage) : m_stage(stage) {}
@@ -691,18 +734,19 @@ namespace {
 
             static std::vector<SSeg> segs;
             segs.clear();
-            for (const auto& s : g.shelves) {
+            for (auto& s : g.shelves) {
                 if (!s.visible || s.kind != m_stage || s.pile.empty())
                     continue;
                 const auto m = s.mon.lock();
                 if (!m || m.get() != mon.get())
                     continue;
+                sampleAmbient(s, mon, ctx.m_data.damage);
                 const auto& p = s.pile.points();
-                const auto& h = s.pile.heights();
+                const auto  h = smoothed(s.pile.heights());
                 for (size_t i = 0; i + 1 < p.size(); ++i) {
                     if (h[i] < .05F && h[i + 1] < .05F)
                         continue;
-                    segs.push_back({p[i].x, p[i].y, p[i].nx, p[i].ny, p[i + 1].x, p[i + 1].y, p[i + 1].nx, p[i + 1].ny, h[i], h[i + 1]});
+                    segs.push_back({p[i].x, p[i].y, p[i].nx, p[i].ny, p[i + 1].x, p[i + 1].y, p[i + 1].nx, p[i + 1].ny, h[i], h[i + 1], s.amb[0], s.amb[1], s.amb[2]});
                 }
             }
             if (segs.empty())
@@ -721,6 +765,11 @@ namespace {
             glUniform2f(glGetUniformLocation(g.program, "uRes"), mon->m_pixelSize.x, mon->m_pixelSize.y);
             glUniform2f(glGetUniformLocation(g.program, "uOrigin"), mon->m_position.x, mon->m_position.y);
             glUniform1f(glGetUniformLocation(g.program, "uScale"), mon->m_scale);
+            const auto snow = Drifts::snowColor();
+            const auto shade = Drifts::shadeColor();
+            glUniform4fv(glGetUniformLocation(g.program, "uSnow"), 1, snow.data());
+            glUniform3fv(glGetUniformLocation(g.program, "uShade"), 1, shade.data());
+            glUniform1f(glGetUniformLocation(g.program, "uAmbient"), Drifts::ambient());
 
             for (const auto& rect : ctx.m_data.damage.getRects()) {
                 g_pHyprOpenGL->scissor(ctx, &rect);
@@ -788,6 +837,9 @@ namespace Surfaces {
         glEnableVertexAttribArray(2);
         glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(SSeg), reinterpret_cast<void*>(offsetof(SSeg, h0)));
         glVertexAttribDivisor(2, 1);
+        glEnableVertexAttribArray(3);
+        glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, sizeof(SSeg), reinterpret_cast<void*>(offsetof(SSeg, r)));
+        glVertexAttribDivisor(3, 1);
         glBindVertexArray(prevVao);
     }
 
@@ -902,6 +954,8 @@ namespace Surfaces {
             if (x < s.box.x - 4 || x > s.box.x + s.box.w + 4 || y1 < s.box.y - 4 || y0 > s.box.y + s.box.h + 4)
                 continue;
             std::vector<CCurvePile::SSpill> spills;
+            if (rand() % 5 < 2) // not every flake that could, sticks
+                continue;
             if (!s.pile.land(x, y0, y1, radius, Drifts::rate(), spills))
                 continue;
             s.dirty = true;

@@ -1,15 +1,31 @@
 R"GLSL(#version 300 es
 precision highp float;
 
-in float vH;
+in float vUp; // px above the contour
+in float vH;  // snow thickness here, px
 in vec2  vN;
+in vec3  vAmb; // colour of what lies under the snow
+
+uniform vec4  uSnow; // lit colour, opacity
+uniform vec3  uShade;
+uniform float uAmbient;
+
 out vec4 color;
 
 void main() {
-    float a = smoothstep(0.0, 1.8, vH) * 0.92;
-    vec2  n = normalize(vN + vec2(0.0, -0.0001));
-    float lit = 0.70 + 0.30 * clamp(dot(n, normalize(vec2(-0.35, -0.95))), 0.0, 1.0);
-    vec3  rgb = mix(vec3(0.70, 0.80, 0.94), vec3(0.97, 0.99, 1.0), lit);
-    color = vec4(rgb * a, a);
+    // soft on both sides: a feathered top, and a base that melts into the picture
+    float a = smoothstep(-2.0, 1.2, vUp) * (1.0 - smoothstep(vH - 1.6, vH + 0.9, vUp)) * smoothstep(0.3, 3.5, vH) * uSnow.a;
+
+    vec2  n    = normalize(vN + vec2(0.0, -0.0001));
+    float lit  = 0.75 * clamp(vUp / max(vH, 1.0), 0.0, 1.0) + 0.25 * clamp(dot(n, normalize(vec2(-0.35, -0.95))), 0.0, 1.0);
+    vec3  rgb  = mix(uShade, uSnow.rgb, smoothstep(0.0, 1.0, lit));
+
+    // take the hue and the brightness of the scene, so it doesn't glow on a dim photo
+    float lum   = dot(vAmb, vec3(0.299, 0.587, 0.114));
+    vec3  hue   = clamp(vAmb / max(lum, 0.12), 0.8, 1.22);
+    float light = mix(0.68, 1.04, smoothstep(0.0, 0.7, lum));
+    rgb         = clamp(rgb * mix(vec3(1.0), hue * light, uAmbient), 0.0, 1.0);
+
+    color = vec4(rgb * a, a); // premultiplied
 }
 )GLSL"

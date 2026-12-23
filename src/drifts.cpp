@@ -1,5 +1,6 @@
 #include "drifts.hpp"
 #include "pile.hpp"
+#include "smooth.hpp"
 
 #include <random>
 #include <unordered_map>
@@ -7,6 +8,7 @@
 #include <GLES3/gl32.h>
 
 #include <hyprland/src/config/values/types/BoolValue.hpp>
+#include <hyprland/src/config/values/types/ColorValue.hpp>
 #include <hyprland/src/config/values/types/FloatValue.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/window/Window.hpp>
@@ -25,7 +27,8 @@ namespace {
 
     struct {
         SP<Config::Values::CBoolValue>  enabled, shovel;
-        SP<Config::Values::CFloatValue> max, rate;
+        SP<Config::Values::CFloatValue> max, rate, opacity, ambient;
+        SP<Config::Values::CColorValue> color, shade;
     } g_cfg;
 
     struct SLedge {
@@ -38,10 +41,22 @@ namespace {
         bool         drawn   = false; // in the frame being rendered
     };
 
-    struct SLump {
-        float x, y, vx, vy, radius, age;
-        int   stage = 0;
+    // Airborne snow: powder thrown by the shovel, lumps that broke off.
+    struct SGrain {
+        float       x, y, vx, vy, radius, age, life;
+        float       area;  // returns to its drift if it falls back onto it
+        const void* ledge; // the drift it came from
+        int         stage = 0; // which render stage draws it
     };
+
+    // A flake that has just touched down and is sinking into its drift.
+    struct SSettling {
+        const void* ledge;
+        float       x; // window-local
+        float       radius, depth, area, age;
+    };
+
+    constexpr float SETTLE = 1.0F; // s
 
     // One stretch of a drift between two samples, monitor-independent: window-local logical px.
     struct SSegment {
@@ -51,7 +66,8 @@ namespace {
     struct {
         GLuint                                  program = 0, vao = 0, vbo = 0;
         std::unordered_map<const void*, SLedge> ledges;
-        std::vector<SLump>                      lumps;
+        std::vector<SGrain>                     grains;
+        std::vector<SSettling>                  settling;
         Vector2D                                cursor;
         std::mt19937                            rng{1224};
     } g;
@@ -72,39 +88,109 @@ namespace {
         return {l.box.x - 2, l.box.y + l.box.h - tall, l.box.w + 4, tall + 2};
     }
 
-    void drop(float x, float y, float height, int stage = 0) {
-        if (g.lumps.size() >= 240)
-            return;
-        g.lumps.push_back({x, y, (random01() - 0.5F) * 50, random01() * 40, std::clamp(1.2F + height * 0.35F, 1.5F, 7.F), 0, stage});
+    void grain(const void* ledge, float x, float y, float vx, float vy, float radius, float life, float area = 0, int stage = 0) {
+        if (g.grains.size() < 600)
+            g.grains.push_back({x, y, vx, vy, radius, 0, life, area, ledge, stage});
     }
 
-    void shed(SLedge& l) {
+    void shed(const void* key, SLedge& l) {
+        std::erase_if(g.settling, [key](const SSettling& f) { return f.ledge == key; });
         if (l.pile.area() <= 0)
             return;
         g_pHyprRenderer->damageBox(reachOf(l));
-        for (const auto& c : l.pile.shed())
-            drop(l.box.x + c.x, l.box.y + l.box.h - c.height / 2, c.height);
+        const float base = l.box.y + l.box.h;
+        for (const auto& c : l.pile.shed()) {
+            const float x = l.box.x + c.x;
+            if (c.height > 3) // a lump of uneven size, with its own powder
+                grain(nullptr, x, base - c.height / 2, (random01() - 0.5F) * 40, random01() * 30, 1.3F + c.height * (0.15F + 0.2F * random01()), 1.5F);
+            for (int i = 0; i < 1 + c.height / 3; ++i)
+                grain(nullptr, x + (random01() - 0.5F) * 12, base - random01() * c.height, (random01() - 0.5F) * 60, -random01() * 35, 0.6F + random01(),
+                      0.7F + random01() * 0.7F);
+        }
     }
 
-    void shovel(SLedge& l, const Vector2D& cursor) {
+    // The cursor scoops: part of the snow heaps up ahead, part flies off as powder.
+    void shovel(const void* key, SLedge& l, const Vector2D& cursor, float dt) {
         const auto moved = cursor - g.cursor;
         if (std::abs(moved.x) < 0.5 || std::abs(moved.x) > 250)
             return;
         const float x = cursor.x - l.box.x, above = l.box.y + l.box.h - cursor.y;
-        if (x < -10 || x > l.box.w + 10 || above < -8 || above > l.pile.maxHeight() * 2 + 6)
+        if (x < -14 || x > l.box.w + 14 || above < -8 || above > l.pile.maxHeight() * 2 + 6)
             return;
         const int   dir   = moved.x > 0 ? 1 : -1;
         const float level = std::max(above, 0.F);
-        // step along the path, so that a quick swipe ploughs all of it
-        const int   steps = std::max(1, static_cast<int>(std::abs(moved.x) / 8));
-        const float area  = l.pile.area();
-        float       spilled = 0;
-        for (int i = 1; i <= steps; ++i)
-            spilled += l.pile.plough(x - moved.x + moved.x * i / steps, level, dir);
-        for (; spilled > 0; spilled -= 60)
-            drop(l.box.x + (dir > 0 ? l.box.w : 0) + dir * random01() * 8, l.box.y + l.box.h - random01() * 8, std::min(spilled / 6, 10.F));
-        if (area > 0)
+        const float speed = std::abs(moved.x) / std::max(dt, 0.001F);
+        const float spray = std::clamp(speed / 1400, 0.2F, 0.7F); // a flick throws, a slow push ploughs
+        const float base  = l.box.y + l.box.h;
+        // step along the path, so that a quick swipe clears all of it
+        const int steps = std::max(1, static_cast<int>(std::abs(moved.x) / 6));
+        for (int i = 1; i <= steps; ++i) {
+            const float at  = x - moved.x + moved.x * i / steps;
+            const float cut = l.pile.dig(at, level);
+            if (cut <= 0)
+                continue;
             l.dirty = true;
+
+            const float spilled = l.pile.push(at, dir, cut * (1 - spray));
+            for (float a = cut * spray; a > 0; a -= 6) {
+                if (random01() * 6 > a)
+                    break;
+                grain(key, l.box.x + at + dir * random01() * 10, base - level - random01() * 7, dir * (15 + random01() * (60 + speed * 0.12F)),
+                      -(20 + random01() * (50 + speed * 0.08F)), 0.6F + random01() * random01() * 1.6F, 1.6F, 6);
+            }
+            for (float a = spilled; a > 0; a -= 9) // over the edge
+                grain(nullptr, l.box.x + (dir > 0 ? l.box.w : 0) + dir * random01() * 9, base - random01() * 9, dir * random01() * 35, random01() * 20,
+                      0.7F + random01() * 1.7F, 1.1F);
+        }
+    }
+
+    void flyGrains(float dt) {
+        float      x1 = 1e9F, y1 = 1e9F, x2 = -1e9F, y2 = -1e9F;
+        const auto seen = [&](const SGrain& p) {
+            const float r = p.radius * 2.1F + 2;
+            x1            = std::min(x1, p.x - r);
+            y1            = std::min(y1, p.y - r);
+            x2            = std::max(x2, p.x + r);
+            y2            = std::max(y2, p.y + r);
+        };
+        const float drag = std::exp(-dt * 2.2F); // snow floats rather than drops
+        std::erase_if(g.grains, [&](SGrain& p) {
+            seen(p);
+            p.vx *= drag;
+            p.vy = p.vy * drag + (260 + p.radius * 90) * dt;
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.age += dt;
+            seen(p);
+            if (p.ledge && p.vy > 0) { // powder that comes down on its own drift stays there
+                const auto it = g.ledges.find(p.ledge);
+                if (it != g.ledges.end()) {
+                    auto&       l = it->second;
+                    const float x = p.x - l.box.x;
+                    if (x >= 0 && x <= l.box.w && p.y >= l.box.y + l.box.h - l.pile.height(x)) {
+                        l.pile.deposit(x, p.area);
+                        l.dirty = true;
+                        return true;
+                    }
+                }
+            }
+            return p.age > p.life;
+        });
+        if (x2 > x1)
+            g_pHyprRenderer->damageBox(CBox{x1, y1, x2 - x1, y2 - y1});
+    }
+
+    void settle(float dt) {
+        std::erase_if(g.settling, [dt](SSettling& f) {
+            const auto it = g.ledges.find(f.ledge);
+            if (it == g.ledges.end())
+                return true;
+            auto& l = it->second;
+            f.age += dt;
+            l.pile.deposit(f.x, f.area * std::min(dt, SETTLE) / SETTLE);
+            l.dirty = true;
+            return f.age >= SETTLE;
+        });
     }
 
     class CDriftPassElement : public IPassElement {
@@ -128,7 +214,7 @@ namespace {
 
             static std::vector<SSegment> segments;
             segments.clear();
-            const auto& h = l.pile.samples();
+            const auto h = smoothed(l.pile.samples());
             for (size_t i = 0; i + 1 < h.size(); ++i) {
                 const float x0 = i * CPile::COL, x1 = std::min<float>((i + 1) * CPile::COL, box.w);
                 if (x1 > x0 && (h[i] > 0.05F || h[i + 1] > 0.05F))
@@ -152,6 +238,10 @@ namespace {
             glUniform2f(glGetUniformLocation(g.program, "uRes"), mon->m_pixelSize.x, mon->m_pixelSize.y);
             glUniform2f(glGetUniformLocation(g.program, "uOrigin"), ox, oy);
             glUniform1f(glGetUniformLocation(g.program, "uScale"), scale);
+            const auto snow = Drifts::snowColor();
+            const auto shade = Drifts::shadeColor();
+            glUniform4fv(glGetUniformLocation(g.program, "uSnow"), 1, snow.data());
+            glUniform3fv(glGetUniformLocation(g.program, "uShade"), 1, shade.data());
 
             // translucent pixels may only be drawn inside damage
             for (const auto& rect : ctx.m_data.damage.getRects()) {
@@ -201,6 +291,10 @@ namespace Drifts {
         add(g_cfg.max = makeShared<CFloatValue>("plugin:xmas:drift_max", "tallest drift, px", 16.F, SFloatValueOptions{.min = 4.F, .max = 60.F}));
         add(g_cfg.rate = makeShared<CFloatValue>("plugin:xmas:drift_rate", "how fast drifts grow", 1.F, SFloatValueOptions{.min = 0.F, .max = 20.F}));
         add(g_cfg.shovel = makeShared<CBoolValue>("plugin:xmas:shovel", "the cursor shovels the drifts", true));
+        add(g_cfg.color = makeShared<CColorValue>("plugin:xmas:drift_color", "lit side of lying snow", 0xFFDCE3EE));
+        add(g_cfg.shade = makeShared<CColorValue>("plugin:xmas:drift_shade", "shaded side of lying snow", 0xFF9AAAC6));
+        add(g_cfg.opacity = makeShared<CFloatValue>("plugin:xmas:drift_opacity", "how solid lying snow is", 0.86F, SFloatValueOptions{.min = 0.1F, .max = 1.F}));
+        add(g_cfg.ambient = makeShared<CFloatValue>("plugin:xmas:drift_ambient", "how much snow takes the light under it", 0.5F, SFloatValueOptions{.min = 0.F, .max = 1.F}));
     }
 
     void initGL(GLuint program) {
@@ -222,14 +316,16 @@ namespace Drifts {
         glDeleteVertexArrays(1, &g.vao);
         glDeleteBuffers(1, &g.vbo);
         g.ledges.clear();
-        g.lumps.clear();
+        g.grains.clear();
+        g.settling.clear();
     }
 
     void clear() {
-        if (g.ledges.empty() && g.lumps.empty())
+        if (g.ledges.empty() && g.grains.empty())
             return;
         g.ledges.clear();
-        g.lumps.clear();
+        g.grains.clear();
+        g.settling.clear();
         for (const auto& mon : State::monitorState()->monitors())
             g_pHyprRenderer->damageMonitor(mon);
     }
@@ -263,17 +359,14 @@ namespace Drifts {
                 continue; // the snow waits there until the workspace comes back
 
             if (std::abs(box.x - l.box.x) > 4 || std::abs(box.y - l.box.y) > 4 || std::abs(box.w - l.box.w) > 4 || std::abs(box.h - l.box.h) > 4) {
-                shed(l);
+                shed(w.get(), l);
                 l.box   = box;
                 l.still = 0;
             } else
                 l.still += dt;
             l.pile.shape(box.w, g_cfg.max->value());
             if (g_cfg.shovel->value())
-                shovel(l, cursor);
-            if (l.dirty)
-                g_pHyprRenderer->damageBox(reachOf(l));
-            l.dirty = false;
+                shovel(w.get(), l, cursor, dt);
         }
 
         // a closed window drops its snow
@@ -281,22 +374,23 @@ namespace Drifts {
             const auto w = entry.second.window.lock();
             if (w && w.get() == entry.first && w->mapped() && !w->isHidden())
                 return false;
-            shed(entry.second);
+            shed(entry.first, entry.second);
             return true;
         });
 
         g.cursor = cursor;
 
-        for (auto& p : g.lumps) {
-            const float was = p.y;
-            p.vy += 700 * dt;
-            p.x += p.vx * dt;
-            p.y += p.vy * dt;
-            p.age += dt;
-            const float r = p.radius * 2.1F + 2;
-            g_pHyprRenderer->damageBox(CBox{p.x - r - std::abs(p.vx) * dt, was - r, 2 * (r + std::abs(p.vx) * dt), p.y - was + 2 * r});
+        settle(dt);
+        flyGrains(dt);
+
+        for (auto& [key, l] : g.ledges) {
+            if (!l.visible)
+                continue;
+            l.dirty |= l.pile.slump(); // a fresh heap keeps crumbling for a moment
+            if (l.dirty)
+                g_pHyprRenderer->damageBox(reachOf(l));
+            l.dirty = false;
         }
-        std::erase_if(g.lumps, [](const SLump& p) { return p.age > 1.4F; });
     }
 
     float maxHeight() {
@@ -308,18 +402,32 @@ namespace Drifts {
     }
 
     void spawnLump(float x, float y, float height, int stage) {
-        drop(x, y, height, stage);
+        grain(nullptr, x, y, (random01() - 0.5F) * 40, random01() * 30, std::clamp(0.8F + height * 0.22F, 1.F, 3.5F), 1.2F, 0, stage);
     }
 
-    bool land(float x, float y0, float y1, float radius) {
+    std::array<float, 4> snowColor() {
+        const auto v = static_cast<uint32_t>(g_cfg.color->value());
+        return {((v >> 16) & 255) / 255.F, ((v >> 8) & 255) / 255.F, (v & 255) / 255.F, g_cfg.opacity->value()};
+    }
+
+    std::array<float, 3> shadeColor() {
+        const auto v = static_cast<uint32_t>(g_cfg.shade->value());
+        return {((v >> 16) & 255) / 255.F, ((v >> 8) & 255) / 255.F, (v & 255) / 255.F};
+    }
+
+    float ambient() {
+        return g_cfg.ambient->value();
+    }
+
+    bool land(float x, float y0, float y1, float radius, float depth) {
         for (auto& [key, l] : g.ledges) {
             if (!l.visible || l.still < 0.5F || x < l.box.x || x > l.box.x + l.box.w)
                 continue;
             const float top = l.box.y + l.box.h - l.pile.height(x - l.box.x);
-            if (y0 >= top || y1 < top || random01() > 0.5F)
+            if (y0 >= top || y1 < top || random01() > 0.6F)
                 continue;
-            l.pile.deposit(x - l.box.x, radius * radius * 6 * g_cfg.rate->value());
-            l.dirty = true;
+            if (g.settling.size() < 200) // about as much snow as the flake itself holds
+                g.settling.push_back({key, x - static_cast<float>(l.box.x), radius, depth, radius * radius * 2.5F * g_cfg.rate->value(), 0});
             return true;
         }
         return false;
@@ -327,12 +435,23 @@ namespace Drifts {
 
     void lumps(PHLMONITOR mon, int stage, std::vector<SInstance>& out) {
         const float scale = mon->m_scale;
-        for (const auto& p : g.lumps) {
-            if (p.stage != stage)
+        const auto  put   = [&](float x, float y, float radius, float depth, float squash) {
+            out.push_back({static_cast<float>((x - mon->m_position.x) * scale), static_cast<float>((y - mon->m_position.y) * scale), radius * scale, depth, 0, -squash});
+        };
+        // settling flakes flatten out and sink into the surface
+        for (const auto& f : g.settling) {
+            if (stage != 0)
+                break;
+            const auto it = g.ledges.find(f.ledge);
+            if (it == g.ledges.end() || !it->second.visible)
                 continue;
-            const float fade = std::clamp((1.4F - p.age) / 0.4F, 0.F, 1.F);
-            out.push_back({static_cast<float>((p.x - mon->m_position.x) * scale), static_cast<float>((p.y - mon->m_position.y) * scale), p.radius * fade * scale, 0.75F, 0, 0});
+            const auto& l = it->second;
+            const float k = f.age / SETTLE;
+            put(l.box.x + f.x, l.box.y + l.box.h - l.pile.height(f.x) - f.radius * (0.7F - 0.9F * k), f.radius * (1 - 0.25F * k), f.depth, std::max(k, 0.001F));
         }
+        for (const auto& p : g.grains)
+            if (p.stage == stage)
+                put(p.x, p.y, p.radius * std::clamp((p.life - p.age) / 0.35F, 0.F, 1.F), 0.72F, 0);
     }
 
     void onPreWindows() {

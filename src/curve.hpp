@@ -44,10 +44,19 @@ class CCurvePile {
             m_p[i]          = {poly[seg - 1].first + (poly[seg].first - poly[seg - 1].first) * t,
                                poly[seg - 1].second + (poly[seg].second - poly[seg - 1].second) * t, 0, -1};
         }
-        // tangent from neighbours; normal is the upward/left side of the left-to-right contour
+        for (int pass = 0; pass < 4; ++pass) {
+            SPoint prev = m_p.front();
+            for (size_t i = 1; i + 1 < n; ++i) {
+                const SPoint cur = m_p[i];
+                m_p[i].x         = (prev.x + 2 * cur.x + m_p[i + 1].x) / 4;
+                m_p[i].y         = (prev.y + 2 * cur.y + m_p[i + 1].y) / 4;
+                prev             = cur;
+            }
+        }
+        // tangent from neighbours a few samples away; normal is the upward/left side of the left-to-right contour
         for (size_t i = 0; i < n; ++i) {
-            const auto& a = m_p[std::max<size_t>(i, 1) - 1];
-            const auto& b = m_p[std::min(i + 1, n - 1)];
+            const auto& a = m_p[std::max<size_t>(i, 3) - 3];
+            const auto& b = m_p[std::min(i + 3, n - 1)];
             const float dx = b.x - a.x, dy = b.y - a.y, l = std::hypot(dx, dy);
             m_p[i].nx = l > 0 ? dy / l : 0;
             m_p[i].ny = l > 0 ? -dx / l : -1;
@@ -112,32 +121,34 @@ class CCurvePile {
         if (best < 0)
             return false;
 
-        static constexpr float W[] = {1, 2, 3, 2, 1};
-        const float area = radius * radius * 6 * rate;
-        for (int k = -2; k <= 2; ++k) {
+        // about as much snow as the flake holds, laid down wide and soft
+        static constexpr float W[] = {1, 3, 5, 7, 5, 3, 1};
+        const float area = radius * radius * 2.5F * rate;
+        for (int k = -3; k <= 3; ++k) {
             const int i = best + k;
             if (i >= 0 && i < static_cast<int>(m_h.size()))
-                m_h[i] += area * W[k + 2] / 9 / COL;
+                m_h[i] += area * W[k + 3] / 25 / COL;
         }
         relax(spills);
         return true;
     }
 
-    // A blade at x, `cursorY` above the contour, moving horizontally: cuts the heap to cursor height.
+    // A blade at x, `cursorY` above the contour: scoops a rounded hollow.
     bool shovel(float x, float cursorY, std::vector<SSpill>& spills) {
         bool any = false;
         for (size_t i = 0; i < m_p.size(); ++i) {
             const auto& p = m_p[i];
-            if (std::abs(p.x - x) > 10)
+            const float dx = (p.x - x) / 14;
+            if (std::abs(dx) > 1)
                 continue;
             const float above = p.y - cursorY;
             if (above < -8 || above > m_max * 2 + 6)
                 continue;
-            const float level = std::max(above, 0.F);
+            const float level = std::max(above, 0.F) + dx * dx * 7;
             if (m_h[i] <= level)
                 continue;
-            const float cut = m_h[i] - level;
-            m_h[i] = level;
+            const float cut = (m_h[i] - level) * 0.92F; // never comes off quite clean
+            m_h[i] -= cut;
             any = true;
             spills.push_back({p.x, p.y + p.ny * level, cut});
         }
@@ -175,7 +186,9 @@ class CCurvePile {
                 }
             }
             for (size_t i = 0; i < n; ++i) {
-                const float cap = m_max * std::clamp(-m_p[i].ny, 0.F, 1.F);
+                // thins out towards the ends of the contour
+                const float ends = std::clamp(std::min(i, n - 1 - i) * COL / 24, 0.F, 1.F);
+                const float cap  = m_max * std::clamp(-m_p[i].ny, 0.F, 1.F) * std::sqrt(ends);
                 if (m_h[i] <= cap + 0.01F)
                     continue;
                 const float excess = m_h[i] - cap;
