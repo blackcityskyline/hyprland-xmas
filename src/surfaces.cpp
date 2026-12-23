@@ -688,7 +688,7 @@ namespace {
     // Only what has just been repainted is read: that is the picture without our snow.
     void sampleAmbient(SShelf& s, PHLMONITOR mon, const CRegion& damage) {
         const auto now = std::chrono::steady_clock::now();
-        if (now - s.ambAt < std::chrono::seconds(10))
+        if (Drifts::ambient() <= 0 || now - s.ambAt < std::chrono::seconds(10))
             return;
         const auto& p = s.pile.points();
         GLint       drawFb = 0, readFb = 0;
