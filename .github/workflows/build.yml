@@ -5,7 +5,8 @@ jobs:
     runs-on: ubuntu-latest
     container: archlinux:latest
     steps:
-      - run: pacman -Syu --noconfirm base-devel git hyprland lua
+      - run: pacman -Syu --noconfirm base-devel git hyprland lua nlohmann-json
       - uses: actions/checkout@v4
       - run: pacman -Q hyprland gcc
       - run: make
+      - run: make test
