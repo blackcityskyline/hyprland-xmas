@@ -7,11 +7,12 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace Geom {
 
-    enum eKind : int { LINE = 0, GLOW = 1, BULB = 2 };
+    enum eKind : int { LINE = 0, GLOW = 1, BULB = 2, VIVID = 3 }; // VIVID: a lamp keeping its colour
 
     struct SPrim {
         float ax, ay, bx, by; // segment ends (a == b for a dot)
@@ -52,6 +53,7 @@ namespace Geom {
     struct SStrand {
         int64_t             key = 0;
         float               s0 = 0, len = 0;
+        float               grown = 1e9F; // how much of it is strung up already
         eStrand             kind = LINK;
         bool                fray = false;
         std::vector<SPoint> pts;
@@ -74,6 +76,7 @@ namespace Geom {
         float rx, ry, s, phase, glow;
         int   tone;
         bool  dying;
+        int   strand;
     };
 
     struct SPlan {
@@ -85,13 +88,14 @@ namespace Geom {
 
     class CPlanter {
       public:
-        CPlanter(const std::vector<SWindow>& windows, float screenW, float screenH, int seed) : m_wins(windows), m_w(screenW), m_h(screenH), m_seed(seed) {}
+        CPlanter(const std::vector<SWindow>& windows, float screenW, float screenH, int seed, float half = -1) :
+            m_wins(windows), m_w(screenW), m_h(screenH), m_seed(seed), m_half(half) {}
 
         SPlan plant() {
             m_plan = {};
             if (m_wins.empty())
                 return m_plan;
-            m_plan.half = halfGap();
+            m_plan.half = m_half >= 0 ? m_half : halfGap();
             roads();
             const int root = m_sides[0][L].front();
             wire(root, 0);
@@ -126,6 +130,7 @@ namespace Geom {
         const std::vector<SWindow>&                  m_wins;
         float                                        m_w, m_h;
         int                                          m_seed;
+        float                                        m_half;
         SPlan                                        m_plan;
         std::vector<SNode>                           m_nodes;
         std::vector<SEdge>                           m_edges;
@@ -407,15 +412,23 @@ namespace Geom {
         void falsePaths() {
             const size_t                         hosts = m_plan.strands.size();
             std::vector<std::pair<float, float>> hung;
-            for (const auto& w : m_wins) {
+            for (size_t i = 0; i < m_wins.size(); ++i) {
+                const auto& w  = m_wins[i];
                 const float id = w.id * 57 + m_seed * 3;
 
-                // spur: the wire starts down a free gap and breaks off
+                // spur: the wire starts down a free gap beside this window and breaks off
                 std::vector<std::pair<int, int>> forks;
-                for (int u : m_wired)
-                    for (int e : m_nodes[u].edges)
-                        if (m_edges[e].cov == 0 && m_edges[e].d > 90)
-                            forks.emplace_back(u, e);
+                for (const auto& ids : m_sides[i])
+                    for (size_t n = 1; n < ids.size(); ++n) {
+                        const int ei = edge(ids[n - 1], ids[n]);
+                        const auto& e = m_edges[ei];
+                        if (e.cov > 0 || e.d <= 90)
+                            continue;
+                        if (m_nodes[e.i].s >= 0)
+                            forks.emplace_back(e.i, ei);
+                        else if (m_nodes[e.j].s >= 0)
+                            forks.emplace_back(e.j, ei);
+                    }
                 if (!forks.empty()) {
                     const auto [u, ei] = forks[std::min<size_t>(forks.size() - 1, rnd(id) * forks.size())];
                     auto&       e      = m_edges[ei];
@@ -428,11 +441,13 @@ namespace Geom {
                     add(std::move(t));
                 }
 
-                // drop: a torn end hanging off a horizontal run
-                for (int n = 0; n < 14 && hosts > 0; ++n) {
-                    const auto& h = m_plan.strands[std::min<size_t>(hosts - 1, rnd(id + n * 5 + 20) * hosts)];
-                    if (h.pts.size() <= 8)
-                        continue;
+                // drop: a torn end hanging off one of this window's own runs
+                std::vector<size_t> own;
+                for (size_t n = 0; n < hosts; ++n)
+                    if (m_plan.strands[n].key / 8 == w.id && m_plan.strands[n].pts.size() > 8)
+                        own.push_back(n);
+                for (int n = 0; n < 14 && !own.empty(); ++n) {
+                    const auto&  h = m_plan.strands[own[std::min<size_t>(own.size() - 1, rnd(id + n * 5 + 20) * own.size())]];
                     const size_t k = 2 + static_cast<size_t>(rnd(id + n * 5 + 21) * (h.pts.size() - 4));
                     const SPoint p = h.pts[k], q = h.pts[k - 1];
                     const float  len = 20 + rnd(id + n * 5 + 22) * 30;
@@ -455,24 +470,24 @@ namespace Geom {
             }
         }
 
-        void lamp(const SPoint& p, const SPoint& q, float id, bool dying) {
+        void lamp(const SPoint& p, const SPoint& q, float id, bool dying, int strand) {
             const float d  = std::max(std::hypot(p.x - q.x, p.y - q.y), 0.001F);
             const float sd = rnd(id) > 0.5F ? 1 : -1;
             const float nx = -(p.y - q.y) / d * sd, ny = (p.x - q.x) / d * sd;
             const float ang = std::atan2(ny + 0.7F, nx) + (rnd(id + 40) - 0.5F) * 1.1F;
             const float cx = std::cos(ang), cy = std::sin(ang), len = 3 + rnd(id + 80) * 4;
             const float ex = p.x + cx * len, ey = p.y + cy * len;
-            m_plan.bulbs.push_back({p.x, p.y, ex, ey, ex + cx * 3, ey + cy * 3, cx, cy, p.rx, p.ry, p.s, id, 13 + rnd(id + 120) * 9, std::min(3, static_cast<int>(rnd(id + 160) * 4)), dying});
+            m_plan.bulbs.push_back({p.x, p.y, ex, ey, ex + cx * 3, ey + cy * 3, cx, cy, p.rx, p.ry, p.s, id, 13 + rnd(id + 120) * 9, std::min(3, static_cast<int>(rnd(id + 160) * 4)), dying, strand});
         }
 
         // Lights sit unevenly: dense on the dressed runs, sparse along the way.
         void lamps() {
             for (size_t n = 0; n < m_plan.strands.size(); ++n) {
                 const auto& st = m_plan.strands[n];
-                float       id = n * 97 + m_seed;
+                float       id = st.key * 97 + m_seed; // by key: lamps don't reshuffle when windows open
                 if (st.stub()) { // most torn ends are dark, some carry one failing lamp
                     if (st.pts.size() > 4 && rnd(id + 7) > 0.45F)
-                        lamp(st.pts[st.pts.size() - 3], st.pts[st.pts.size() - 4], id, true);
+                        lamp(st.pts[st.pts.size() - 3], st.pts[st.pts.size() - 4], id, true, n);
                     continue;
                 }
                 float  next = st.s0 + 8 + rnd(id) * 14;
@@ -483,19 +498,65 @@ namespace Geom {
                     const auto& p = st.pts[i];
                     ++id;
                     if (p.z > 0)
-                        lamp(p, st.pts[i - 1], id, false);
+                        lamp(p, st.pts[i - 1], id, false, n);
                     next += p.dressed ? (rnd(id + 200) > 0.75F ? 6 : 15 + rnd(id + 240) * 26) : 48 + rnd(id + 240) * 40;
                 }
             }
         }
     };
 
+    // Keeps what is already strung up across replans: only new wire grows.
+    class CGrowth {
+      public:
+        void sync(SPlan& plan) {
+            float first = 1e9F;
+            for (const auto& st : plan.strands)
+                if (!m_grown.contains(st.key))
+                    first = std::min(first, st.s0);
+            std::unordered_map<int64_t, float> next;
+            for (auto& st : plan.strands) {
+                const auto it = m_grown.find(st.key);
+                // a new branch waits for the new wire before it
+                st.grown     = it == m_grown.end() ? first - st.s0 : std::min(it->second, st.len);
+                next[st.key] = st.grown;
+            }
+            m_grown = std::move(next);
+        }
+
+        // Returns whether anything moved.
+        bool step(SPlan& plan, float dt) {
+            float remaining = 0;
+            for (const auto& st : plan.strands)
+                remaining = std::max(remaining, st.len - st.grown);
+            if (remaining <= 0)
+                return false;
+            const float ahead = std::max(420.F, remaining * 1.6F) * dt;
+            for (auto& st : plan.strands)
+                m_grown[st.key] = st.grown = std::min(st.len, st.grown + ahead);
+            return true;
+        }
+
+        void clear() {
+            m_grown.clear();
+        }
+
+      private:
+        std::unordered_map<int64_t, float> m_grown;
+    };
+
+    // How a spot of the gap looks with respect to focus.
+    struct STint {
+        float focus  = 0; // 0..1, how much it touches the focused window
+        float bright = 1;
+    };
+
     inline void line(std::vector<SPrim>& out, float ax, float ay, float bx, float by, float radius, SColor c, float a) {
         out.push_back({ax, ay, bx, by, radius, LINE, c.r, c.g, c.b, a});
     }
 
-    // Two twisted strands with an uneven pitch, lit up to `shown` px from the root.
-    inline void emitWire(std::vector<SPrim>& out, const SPlan& plan, const std::vector<SWindow>& wins, float shown, int wire) {
+    // Two twisted strands with an uneven pitch. `tint(rx, ry)` returns STint.
+    template <typename F>
+    void emitWire(std::vector<SPrim>& out, const SPlan& plan, const std::vector<SWindow>& wins, int wire, SColor focus, F&& tint) {
         const SColor dark  = hex(wire ? 0x1C3326 : 0x5D4029);
         const SColor light = hex(wire ? 0x46684F : 0xB98A55);
         const SColor bare  = hex(0xD8A667);
@@ -507,7 +568,7 @@ namespace Geom {
                     float lx = 0, ly = 0;
                     for (size_t i = 0; i < st.pts.size(); ++i) {
                         const auto& p = st.pts[i];
-                        if (p.s > shown)
+                        if (p.s - st.s0 > st.grown)
                             break;
                         const auto& a = st.pts[i ? i - 1 : 0];
                         const auto& b = i ? p : st.pts[1];
@@ -518,7 +579,8 @@ namespace Geom {
                             bool inside = false;
                             for (const auto& w : wins)
                                 inside |= behind && p.x > w.r.x && p.x < w.r.x + w.r.w && p.y > w.r.y && p.y < w.r.y + w.r.h;
-                            line(out, lx, ly, x, y, (k ? 0.55F : 0.8F) * thin, k ? light : dark, inside ? 0.22F : 1.F);
+                            const float w = tint(p.rx, p.ry).focus;
+                            line(out, lx, ly, x, y, (k ? 0.55F : 0.8F) * thin, mix(k ? light : dark, focus, k ? w * 0.85F : w * 0.45F), inside ? 0.22F : 1.F);
                         }
                         lx = x;
                         ly = y;
@@ -526,7 +588,7 @@ namespace Geom {
                 }
                 // torn end: the copper splays
                 const size_t n = st.pts.size() - 1;
-                if (behind || !st.fray || n < 2 || st.pts[n].s > shown)
+                if (behind || !st.fray || n < 2 || st.len > st.grown)
                     continue;
                 const auto& p  = st.pts[n];
                 const auto& q  = st.pts[n - 2];
@@ -539,28 +601,30 @@ namespace Geom {
             }
     }
 
-    // `weight(rx, ry)` says how much the spot of the gap touches the focused window, 0..1.
     template <typename F>
-    void emitLights(std::vector<SPrim>& out, const SPlan& plan, float t, float shown, float glow, int wire, SColor focus, F&& weight) {
+    void emitLights(std::vector<SPrim>& out, const SPlan& plan, float t, float glow, int wire, SColor focus, F&& tint) {
         static const unsigned TONES[] = {0xFFB44D, 0xFFC870, 0xFFDCA0, 0xFFEFD0};
         const SColor          stalk   = hex(wire ? 0x46684F : 0xB98A55);
-        const bool            growing = shown < plan.total;
         out.clear();
         for (const auto& b : plan.bulbs) {
-            if (b.s > shown)
+            const auto& st    = plan.strands[b.strand];
+            const float along = b.s - st.s0;
+            if (along > st.grown)
                 continue;
-            const float fresh   = growing ? std::max(0.F, 1 - (shown - b.s) / 90) : 0;
+            const float fresh   = st.grown < st.len ? std::max(0.F, 1 - (st.grown - along) / 90) : 0;
             const float flicker = !b.dying ? 1.F : std::sin(t * 13 + b.phase) * std::sin(t * 3.1F + b.phase * 2) > 0.35F ? 0.55F : 0.08F;
             const float breathe = 0.76F + 0.18F * std::sin(t * 0.9F - b.s * 0.011F) + 0.06F * std::sin(t * 2.3F + b.phase);
-            const float v       = std::min(1.F, breathe + fresh) * flicker;
-            const float w       = weight(b.rx, b.ry);
+            const STint look    = tint(b.rx, b.ry);
+            const float w       = look.focus;
+            const float v       = std::min(1.F, breathe + w * 0.2F + fresh) * flicker * look.bright;
             const auto  halo    = mix({1.F, 0.68F, 0.3F}, focus, w);
-            const float radius  = (b.glow + fresh * 14) * (0.4F + glow);
-            out.push_back({b.tx, b.ty, b.tx, b.ty, radius, GLOW, halo.r, halo.g, halo.b, v * glow});
+            const float radius  = (b.glow + fresh * 14) * (0.4F + glow) * (1 + w * 0.45F);
+            out.push_back({b.tx, b.ty, b.tx, b.ty, radius, GLOW, halo.r, halo.g, halo.b, std::min(1.F, v * glow * (1 + w * 0.5F))});
             line(out, b.px, b.py, b.ex, b.ey, 0.5F, stalk, 1);
             line(out, b.tx - b.cx * 1.7F, b.ty - b.cy * 1.7F, b.tx + b.cx * 1.7F, b.ty + b.cy * 1.7F, 1.9F, hex(0x4A3A28), 1);
-            const auto tone = mix(hex(TONES[b.tone]), focus, w);
-            out.push_back({b.tx - b.cx * 1.7F, b.ty - b.cy * 1.7F, b.tx + b.cx * 1.7F, b.ty + b.cy * 1.7F, 1.9F, BULB, tone.r, tone.g, tone.b, v});
+            const auto  tone = mix(hex(TONES[b.tone]), focus, w);
+            const float size = 1.9F + w * 0.6F;
+            out.push_back({b.tx - b.cx * 1.7F, b.ty - b.cy * 1.7F, b.tx + b.cx * 1.7F, b.ty + b.cy * 1.7F, size, static_cast<float>(w > 0.5F ? VIVID : BULB), tone.r, tone.g, tone.b, v});
         }
     }
 }

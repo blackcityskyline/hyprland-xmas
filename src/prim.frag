@@ -21,8 +21,8 @@ void main() {
 
     float a   = clamp(vRadius - d + 0.5, 0.0, 1.0) * vColor.a;
     vec3  rgb = vColor.rgb;
-    if (vKind == 2) // hot core inside the glass
-        rgb = mix(rgb, vec3(1.0, 0.98, 0.94), clamp(1.0 - d / (vRadius * 0.6), 0.0, 1.0));
+    if (vKind >= 2) // hot core inside the glass, faint on tinted lamps so the colour reads
+        rgb = mix(rgb, vec3(1.0, 0.98, 0.94), clamp(1.0 - d / (vRadius * 0.6), 0.0, 1.0) * (vKind == 3 ? 0.3 : 1.0));
     color = vec4(rgb * a, a);
 }
 )GLSL"

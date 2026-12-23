@@ -27,32 +27,41 @@ using Render::GL::g_pHyprOpenGL;
 namespace {
 
     struct {
-        SP<Config::Values::CBoolValue>  enabled, borders, focus;
+        SP<Config::Values::CBoolValue>  enabled, borders, focus, floating;
         SP<Config::Values::CColorValue> focusColor;
-        SP<Config::Values::CFloatValue> glow;
+        SP<Config::Values::CFloatValue> glow, dim;
         SP<Config::Values::CIntValue>   wire, seed, fps;
     } g_cfg;
 
-    // The garland of one workspace.
-    struct SGarland {
-        PHLMONITORREF                monitor;
-        std::vector<PHLWINDOWREF>    members;
-        std::vector<Geom::SWindow>   windows; // where they are heading, monitor-local
-        Geom::SPlan                  plan;
-        std::vector<Geom::SPrim>     wire, lights;
-        std::vector<CBox>            covered; // global logical
-        std::array<float, 3>         params{};
-        std::vector<int64_t>         keys; // strands that exist already
-        float                        shown = 0, lastTick = 0, lastLights = -1;
-        Geom::SRect                  focus{}, previousFocus{};
-        float                        focusAt = -10;
-        bool                         drawn   = false; // in the frame being rendered
-        std::vector<const void*>     seen;
+    struct SFocus {
+        Geom::SRect r{};        // the focused window, plan coords; empty if it is not part of this garland
+        bool        any = false; // some window has focus
     };
+
+    // The garland of one workspace's tiled windows, or of one floating window.
+    struct SGarland {
+        PHLMONITORREF              monitor;
+        std::vector<PHLWINDOWREF>  members;
+        std::vector<Geom::SWindow> windows; // where they are heading, plan coords
+        Geom::SPlan                plan;
+        Geom::CGrowth              growth;
+        std::vector<Geom::SPrim>   wire, lights;
+        std::vector<CBox>          covered; // global logical
+        std::array<float, 3>       params{};
+        Vector2D                   at;      // global position of the plan's origin
+        SFocus                     focus, previousFocus;
+        float                      lastTick = 0, lastLights = -1, focusAt = -10;
+        bool                       floating = false;
+        bool                       fading   = false;
+        bool                       drawn    = false; // in the frame being rendered
+        std::vector<const void*>   seen;
+    };
+
+    constexpr float FLOAT_MARGIN = 40; // where a floating window sits inside its own plan
 
     struct {
         GLuint                                    program = 0, vao = 0, vbo = 0;
-        std::unordered_map<const void*, SGarland> spaces; // by workspace
+        std::unordered_map<const void*, SGarland> spaces; // by workspace, or by window if floating
         std::vector<std::pair<PHLWINDOWREF, int>> ids;    // order of opening
         int                                       nextId = 1;
     } g;
@@ -70,9 +79,21 @@ namespace {
         return w->presentation().renderPresentation().workspaceOffset;
     }
 
+    // Where the plan's origin is right now, apart from a sliding workspace.
+    Vector2D planOrigin(const SGarland& s) {
+        if (!s.floating)
+            return {};
+        const auto w   = s.members.empty() ? nullptr : s.members.front().lock();
+        const auto mon = s.monitor.lock();
+        if (!w || !mon)
+            return {};
+        return w->position(Desktop::View::IGeometric::GEOMETRIC_CURRENT) - mon->m_position + w->presentation().renderPresentation().floatingOffset -
+            Vector2D{FLOAT_MARGIN, FLOAT_MARGIN};
+    }
+
     // With garland_borders the garland follows the compositor's borders: no border, no wire.
     bool member(PHLWINDOW w, const void* space) {
-        return w && w->mapped() && !w->isHidden() && !w->isFloating() && w->m_workspace.get() == space &&
+        return w && w->mapped() && !w->isHidden() && w->m_workspace.get() == space &&
             (!g_cfg.borders->value() || w->presentation().borderSize() > 0);
     }
 
@@ -112,9 +133,8 @@ namespace {
         s.lights.clear();
         s.members.clear();
         s.windows.clear();
-        s.keys.clear();
-        s.plan  = {};
-        s.shown = 0;
+        s.plan = {};
+        s.growth.clear();
     }
 
     float touches(const Geom::SRect& w, float half, float x, float y) {
@@ -151,8 +171,9 @@ namespace {
                     slide = offsetOf(w);
                     break;
                 }
-            const float scale = mon->m_scale;
-            const float ox = slide.x * scale, oy = slide.y * scale;
+            const float    scale = mon->m_scale;
+            const Vector2D shift = slide + planOrigin(s);
+            const float    ox = shift.x * scale, oy = shift.y * scale;
 
             // Same rule as the snow: translucent pixels may only be drawn inside damage.
             static std::vector<Geom::SPrim> instances;
@@ -234,92 +255,61 @@ namespace {
         ctx.m_pass.add(makeUnique<CGarlandPassElement>(space));
     }
 
-    // Returns the wanted delay until the next tick, ms.
-    int tickMonitor(PHLMONITOR mon, float time) {
-        const void* space = mon->m_activeWorkspace.get();
-        if (!space || Fullscreen::controller()->hasFullscreen(mon))
+    // Brings one garland up to date. Returns the wanted delay until the next tick, ms.
+    int update(SGarland& s, const Geom::SPlan* replanned, const SFocus& focus, float time) {
+        const auto mon = s.monitor.lock();
+        if (!mon || s.members.empty())
             return 250;
-
-        std::vector<std::pair<int, PHLWINDOW>> found;
-        for (const auto& w : Desktop::windowState()->windows())
-            if (member(w, space))
-                found.emplace_back(idOf(w), w);
-        std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-
-        auto& s   = g.spaces[space];
-        s.monitor = mon;
-        if (found.empty()) {
-            if (!s.covered.empty())
-                drop(s);
-            return 250;
-        }
-
-        std::vector<Geom::SWindow> windows;
-        s.members.clear();
-        for (const auto& [id, w] : found) {
-            const auto pos  = w->position(Desktop::View::IGeometric::GEOMETRIC_GOAL) - mon->m_position;
-            const auto size = w->size(Desktop::View::IGeometric::GEOMETRIC_GOAL);
-            windows.push_back({{static_cast<float>(pos.x), static_cast<float>(pos.y), static_cast<float>(size.x), static_cast<float>(size.y)}, id});
-            s.members.emplace_back(w);
-        }
-
-        const std::array<float, 3> params{static_cast<float>(g_cfg.wire->value()), static_cast<float>(g_cfg.seed->value()), g_cfg.glow->value()};
-        const bool                 moved = windows.size() != s.windows.size() ||
-            !std::equal(windows.begin(), windows.end(), s.windows.begin(), [](const Geom::SWindow& a, const Geom::SWindow& b) {
-                return a.id == b.id && std::abs(a.r.x - b.r.x) < 1 && std::abs(a.r.y - b.r.y) < 1 && std::abs(a.r.w - b.r.w) < 1 && std::abs(a.r.h - b.r.h) < 1;
-            });
-        const bool rebuild = moved || params != s.params;
-
+        const bool rebuild = replanned != nullptr;
         if (rebuild) {
-            s.windows = windows;
-            s.params  = params;
-            s.plan    = Geom::CPlanter(s.windows, mon->m_size.x, mon->m_size.y, g_cfg.seed->value()).plant();
-            // the wire that was already there stays lit, new branches grow out of it
-            std::vector<int64_t> keys;
-            for (const auto& st : s.plan.strands) {
-                if (std::find(s.keys.begin(), s.keys.end(), st.key) == s.keys.end())
-                    s.shown = std::min(s.shown, st.s0);
-                keys.push_back(st.key);
-            }
-            s.keys = std::move(keys);
+            s.plan = *replanned;
+            s.growth.sync(s.plan); // wire already up stays up, only new branches grow
         }
 
-        const float dt      = std::clamp(time - s.lastTick, 0.F, 0.1F);
-        s.lastTick          = time;
-        const bool growing  = s.shown < s.plan.total;
-        if (growing)
-            s.shown = std::min(s.plan.total, s.shown + std::max(420.F, (s.plan.total - s.shown) * 1.6F) * dt);
+        const float dt     = std::clamp(time - s.lastTick, 0.F, 0.1F);
+        s.lastTick         = time;
+        const bool growing = s.growth.step(s.plan, dt);
 
-        const auto  active = Desktop::focusState()->window();
-        Geom::SRect focus{};
-        if (g_cfg.focus->value())
-            for (size_t i = 0; i < found.size(); ++i)
-                if (found[i].second == active)
-                    focus = windows[i].r;
-        // focus may sit on another monitor or a floating window: then nothing here is tinted
-        if (std::abs(focus.x - s.focus.x) > 0.5F || std::abs(focus.y - s.focus.y) > 0.5F || std::abs(focus.w - s.focus.w) > 0.5F || std::abs(focus.h - s.focus.h) > 0.5F) {
+        const auto differs = [](const SFocus& a, const SFocus& b) {
+            return a.any != b.any || std::abs(a.r.x - b.r.x) > 0.5F || std::abs(a.r.y - b.r.y) > 0.5F || std::abs(a.r.w - b.r.w) > 0.5F || std::abs(a.r.h - b.r.h) > 0.5F;
+        };
+        if (differs(focus, s.focus)) {
             s.previousFocus = s.focus;
             s.focus         = focus;
             s.focusAt       = time;
         }
-        const float fade   = std::clamp((time - s.focusAt) / 0.35F, 0.F, 1.F);
-        const bool  fading = fade < 1;
+        const float fade      = std::clamp((time - s.focusAt) / 0.35F, 0.F, 1.F);
+        const bool  fading    = fade < 1;
+        const bool  wasFading = s.fading;
+        s.fading              = fading;
 
-        const float fps     = growing || fading ? 30.F : static_cast<float>(g_cfg.fps->value());
-        const bool  reshape = rebuild || growing;
+        const float    fps    = growing || fading ? 30.F : static_cast<float>(g_cfg.fps->value());
+        const Vector2D origin = mon->m_position + offsetOf(s.members.front().lock()) + planOrigin(s);
+        const bool     moved  = std::abs(origin.x - s.at.x) > 0.5 || std::abs(origin.y - s.at.y) > 0.5;
+        const bool     rewire = rebuild || growing || fading || wasFading || moved;
 
-        if (reshape || time - s.lastLights >= 1.F / fps - 0.004F) {
-            s.lastLights = time;
-            const auto  argb  = static_cast<unsigned>(g_cfg.focusColor->value());
+        if (rewire || time - s.lastLights >= 1.F / fps - 0.004F) {
+            s.lastLights      = time;
+            s.at              = origin;
+            const auto  color = Geom::hex(static_cast<unsigned>(g_cfg.focusColor->value()));
             const float half  = s.plan.half;
-            Geom::emitLights(s.lights, s.plan, time, s.shown, g_cfg.glow->value(), g_cfg.wire->value(), Geom::hex(argb), [&](float x, float y) {
-                const float now = touches(s.focus, half, x, y);
-                return fading ? touches(s.previousFocus, half, x, y) * (1 - fade) + now * fade : now;
-            });
-            const Vector2D origin = mon->m_position + offsetOf(found.front().second);
-            if (reshape) { // the wire is rebuilt only when it changes
+            const float dim   = g_cfg.dim->value();
+            const auto  look  = [&](const SFocus& f, float x, float y) {
+                const float w = touches(f.r, half, x, y);
+                return Geom::STint{w, f.any ? 1 - dim * (1 - w) : 1};
+            };
+            const auto tint = [&](float x, float y) {
+                auto now = look(s.focus, x, y);
+                if (fading) {
+                    const auto before = look(s.previousFocus, x, y);
+                    now               = {before.focus * (1 - fade) + now.focus * fade, before.bright * (1 - fade) + now.bright * fade};
+                }
+                return now;
+            };
+            Geom::emitLights(s.lights, s.plan, time, g_cfg.glow->value(), g_cfg.wire->value(), color, tint);
+            if (rewire) { // the wire is rebuilt only when it changes
                 damage(s.covered);
-                Geom::emitWire(s.wire, s.plan, s.windows, s.shown, g_cfg.wire->value());
+                Geom::emitWire(s.wire, s.plan, s.windows, g_cfg.wire->value(), color, tint);
                 s.covered.clear();
                 cover(s.covered, s.wire, origin);
                 cover(s.covered, s.lights, origin);
@@ -331,7 +321,103 @@ namespace {
                 damage(boxes);
             }
         }
-        return static_cast<int>(1000.F / fps);
+        // a floating window may be dragged at any moment: look often, redraw only on change
+        return static_cast<int>(1000.F / (s.floating ? std::max(fps, 30.F) : fps));
+    }
+
+    std::array<float, 3> planParams() {
+        return {static_cast<float>(g_cfg.wire->value()), static_cast<float>(g_cfg.seed->value()), g_cfg.glow->value()};
+    }
+
+    bool same(const std::vector<Geom::SWindow>& a, const std::vector<Geom::SWindow>& b) {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const Geom::SWindow& x, const Geom::SWindow& y) {
+            return x.id == y.id && std::abs(x.r.x - y.r.x) < 1 && std::abs(x.r.y - y.r.y) < 1 && std::abs(x.r.w - y.r.w) < 1 && std::abs(x.r.h - y.r.h) < 1;
+        });
+    }
+
+    int tickMonitor(PHLMONITOR mon, float time) {
+        const void* space = mon->m_activeWorkspace.get();
+        if (!space || Fullscreen::controller()->hasFullscreen(mon))
+            return 250;
+
+        std::vector<std::pair<int, PHLWINDOW>> tiled, floating;
+        for (const auto& w : Desktop::windowState()->windows())
+            if (member(w, space))
+                (w->isFloating() ? floating : tiled).emplace_back(idOf(w), w);
+        std::sort(tiled.begin(), tiled.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+
+        const auto active   = Desktop::focusState()->window();
+        const bool anyFocus = g_cfg.focus->value() && active;
+        const auto params   = planParams();
+        const int  seed     = g_cfg.seed->value();
+        int        ms       = 250;
+
+        {
+            auto& s   = g.spaces[space];
+            s.monitor = mon;
+            if (tiled.empty()) {
+                if (!s.covered.empty())
+                    drop(s);
+            } else {
+                std::vector<Geom::SWindow> windows;
+                SFocus                     focus{{}, anyFocus};
+                s.members.clear();
+                for (const auto& [id, w] : tiled) {
+                    const auto pos  = w->position(Desktop::View::IGeometric::GEOMETRIC_GOAL) - mon->m_position;
+                    const auto size = w->size(Desktop::View::IGeometric::GEOMETRIC_GOAL);
+                    windows.push_back({{static_cast<float>(pos.x), static_cast<float>(pos.y), static_cast<float>(size.x), static_cast<float>(size.y)}, id});
+                    s.members.emplace_back(w);
+                    if (anyFocus && w == active)
+                        focus.r = windows.back().r;
+                }
+                const bool  rebuild = !same(windows, s.windows) || params != s.params;
+                Geom::SPlan plan;
+                if (rebuild) {
+                    s.windows = windows;
+                    s.params  = params;
+                    plan      = Geom::CPlanter(s.windows, mon->m_size.x, mon->m_size.y, seed).plant();
+                }
+                ms = std::min(ms, update(s, rebuild ? &plan : nullptr, focus, time));
+            }
+        }
+
+        if (!g_cfg.floating->value())
+            return ms;
+
+        for (const auto& [id, w] : floating) {
+            auto& s    = g.spaces[w.get()];
+            s.floating = true;
+            s.monitor  = mon;
+            s.members  = {PHLWINDOWREF{w}};
+            // planned around the window itself, so that moving it needs no replanning
+            const auto                       size = w->size(Desktop::View::IGeometric::GEOMETRIC_GOAL);
+            const std::vector<Geom::SWindow> windows{{{FLOAT_MARGIN, FLOAT_MARGIN, static_cast<float>(size.x), static_cast<float>(size.y)}, id}};
+            const bool                       rebuild = !same(windows, s.windows) || params != s.params;
+            Geom::SPlan                      plan;
+            if (rebuild) {
+                s.windows = windows;
+                s.params  = params;
+                plan      = Geom::CPlanter(s.windows, size.x + 2 * FLOAT_MARGIN, size.y + 2 * FLOAT_MARGIN, seed, 4).plant();
+            }
+            const SFocus focus{anyFocus && w == active ? windows.front().r : Geom::SRect{}, anyFocus};
+            ms = std::min(ms, update(s, rebuild ? &plan : nullptr, focus, time));
+        }
+        return ms;
+    }
+
+    // Floating garlands go away with their window, or once it is tiled again.
+    void prune() {
+        std::erase_if(g.spaces, [](auto& entry) {
+            auto& s = entry.second;
+            if (!s.floating)
+                return false;
+            const auto w    = s.members.empty() ? nullptr : s.members.front().lock();
+            const bool gone = !w || w.get() != entry.first || !w->mapped() || !w->isFloating() || !g_cfg.floating->value() ||
+                (g_cfg.borders->value() && w->presentation().borderSize() <= 0);
+            if (gone)
+                damage(s.covered);
+            return gone;
+        });
     }
 }
 
@@ -343,7 +429,9 @@ namespace Garland {
         add(g_cfg.enabled = makeShared<CBoolValue>("plugin:xmas:garland", "one garland over the tiled windows", true));
         add(g_cfg.borders = makeShared<CBoolValue>("plugin:xmas:garland_borders", "only around windows that have borders", true));
         add(g_cfg.focus = makeShared<CBoolValue>("plugin:xmas:garland_focus", "tint the lights touching the focused window", true));
-        add(g_cfg.focusColor = makeShared<CColorValue>("plugin:xmas:garland_focus_color", "tint of the focused window", 0xFF7FC8FF));
+        add(g_cfg.focusColor = makeShared<CColorValue>("plugin:xmas:garland_focus_color", "tint of the focused window", 0xFF10B4FF));
+        add(g_cfg.dim = makeShared<CFloatValue>("plugin:xmas:garland_focus_dim", "how much lamps away from focus dim", 0.45F, SFloatValueOptions{.min = 0.F, .max = 1.F}));
+        add(g_cfg.floating = makeShared<CBoolValue>("plugin:xmas:garland_floating", "floating windows get their own garland", true));
         add(g_cfg.glow = makeShared<CFloatValue>("plugin:xmas:garland_glow", "halo strength", 0.55F, SFloatValueOptions{.min = 0.F, .max = 1.F}));
         add(g_cfg.wire = makeShared<CIntValue>("plugin:xmas:garland_wire", "0 copper, 1 dark green", 0, SIntValueOptions{.min = 0, .max = 1}));
         add(g_cfg.seed = makeShared<CIntValue>("plugin:xmas:garland_seed", "rehang variant", 4, SIntValueOptions{.min = 0, .max = 9999}));
@@ -379,6 +467,7 @@ namespace Garland {
                     drop(s);
             return 250;
         }
+        prune();
         int ms = 250;
         for (const auto& mon : State::monitorState()->monitors())
             ms = std::min(ms, tickMonitor(mon, time));
@@ -396,6 +485,13 @@ namespace Garland {
         const auto w = ctx.m_data.currentWindow.lock();
         if (!monitor || !w || Fullscreen::controller()->hasFullscreen(monitor))
             return;
+        // a floating window carries its own garland, right above it
+        if (const auto own = g.spaces.find(w.get()); own != g.spaces.end() && own->second.floating) {
+            auto& f = own->second;
+            if (!f.drawn && !f.wire.empty() && f.monitor.lock() == monitor)
+                add(ctx, own->first, f);
+            return;
+        }
         const auto it = g.spaces.find(w->m_workspace.get());
         if (it == g.spaces.end())
             return;
