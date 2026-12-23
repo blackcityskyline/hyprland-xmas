@@ -506,6 +506,17 @@ namespace Geom {
         }
     };
 
+    // The wire keeps the hue of its lamps, only darker: `level` of their brightness.
+    struct SWire {
+        SColor idle, focused;
+        float  level = 0.4F;
+
+        SColor at(float focus, float k = 1) const {
+            const auto c = mix(idle, focused, focus);
+            return {c.r * level * k, c.g * level * k, c.b * level * k};
+        }
+    };
+
     // Keeps what is already strung up across replans: only new wire grows.
     class CGrowth {
       public:
@@ -557,10 +568,7 @@ namespace Geom {
 
     // Two twisted strands with an uneven pitch. `tint(rx, ry)` returns STint.
     template <typename F>
-    void emitWire(std::vector<SPrim>& out, const SPlan& plan, const std::vector<SWindow>& wins, int wire, SColor focus, F&& tint) {
-        const SColor dark  = hex(wire ? 0x1C3326 : 0x5D4029);
-        const SColor light = hex(wire ? 0x46684F : 0xB98A55);
-        const SColor bare  = hex(0xD8A667);
+    void emitWire(std::vector<SPrim>& out, const SPlan& plan, const std::vector<SWindow>& wins, const SWire& wire, F&& tint) {
         out.clear();
         for (const bool behind : {true, false})
             for (const auto& st : plan.strands) {
@@ -581,7 +589,7 @@ namespace Geom {
                             for (const auto& w : wins)
                                 inside |= behind && p.x > w.r.x && p.x < w.r.x + w.r.w && p.y > w.r.y && p.y < w.r.y + w.r.h;
                             const float w = tint(p.rx, p.ry).focus;
-                            line(out, lx, ly, x, y, (k ? 0.55F : 0.8F) * thin, mix(k ? light : dark, focus, k ? w * 0.85F : w * 0.45F), inside ? 0.22F : 1.F);
+                            line(out, lx, ly, x, y, (k ? 0.55F : 0.8F) * thin, wire.at(w, k ? 1.F : 0.6F), inside ? 0.22F : 1.F);
                         }
                         lx = x;
                         ly = y;
@@ -593,7 +601,8 @@ namespace Geom {
                     continue;
                 const auto& p  = st.pts[n];
                 const auto& q  = st.pts[n - 2];
-                const float an = std::atan2(p.y - q.y, p.x - q.x);
+                const float an   = std::atan2(p.y - q.y, p.x - q.x);
+                const auto  bare = wire.at(tint(p.rx, p.ry).focus, 1.4F);
                 for (const auto& [da, len] : {std::pair{-0.75F, 6.F}, std::pair{0.1F, 8.F}, std::pair{0.9F, 5.F}}) {
                     const float mx = p.x + std::cos(an + da * 0.35F) * len * 0.55F, my = p.y + std::sin(an + da * 0.35F) * len * 0.55F;
                     line(out, p.x, p.y, mx, my, 0.35F, bare, 1);
@@ -603,8 +612,7 @@ namespace Geom {
     }
 
     template <typename F>
-    void emitLights(std::vector<SPrim>& out, const SPlan& plan, float t, float glow, int wire, const std::array<SColor, 2>& base, const std::array<SColor, 2>& focused, F&& tint) {
-        const SColor          stalk   = hex(wire ? 0x46684F : 0xB98A55);
+    void emitLights(std::vector<SPrim>& out, const SPlan& plan, float t, float glow, const SWire& wire, const std::array<SColor, 2>& base, const std::array<SColor, 2>& focused, F&& tint) {
         out.clear();
         for (const auto& b : plan.bulbs) {
             const auto& st    = plan.strands[b.strand];
@@ -620,8 +628,8 @@ namespace Geom {
             const auto  tone    = mix(base[b.tone], focused[b.tone], w);
             const float radius  = (b.glow + fresh * 14) * (0.4F + glow) * (1 + w * 0.45F);
             out.push_back({b.tx, b.ty, b.tx, b.ty, radius, GLOW, tone.r, tone.g, tone.b, std::min(1.F, v * glow * (1 + w * 0.5F))});
-            line(out, b.px, b.py, b.ex, b.ey, 0.5F, stalk, 1);
-            line(out, b.tx - b.cx * 1.7F, b.ty - b.cy * 1.7F, b.tx + b.cx * 1.7F, b.ty + b.cy * 1.7F, 1.9F, hex(0x4A3A28), 1);
+            line(out, b.px, b.py, b.ex, b.ey, 0.5F, wire.at(w), 1);
+            line(out, b.tx - b.cx * 1.7F, b.ty - b.cy * 1.7F, b.tx + b.cx * 1.7F, b.ty + b.cy * 1.7F, 1.9F, hex(0x2A2118), 1);
             const float size = 2.3F + w * 0.4F;
             out.push_back({b.tx - b.cx * 1.7F, b.ty - b.cy * 1.7F, b.tx + b.cx * 1.7F, b.ty + b.cy * 1.7F, size, BULB, tone.r, tone.g, tone.b, v});
         }

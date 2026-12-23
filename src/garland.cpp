@@ -29,7 +29,7 @@ namespace {
     struct {
         SP<Config::Values::CBoolValue>  enabled, borders, focus, floating;
         SP<Config::Values::CColorValue> color, color2, focusColor, focusColor2;
-        SP<Config::Values::CFloatValue> glow, dim;
+        SP<Config::Values::CFloatValue> glow, dim, wireShade;
         SP<Config::Values::CIntValue>   wire, seed, fps;
     } g_cfg;
 
@@ -307,10 +307,11 @@ namespace {
                 }
                 return now;
             };
-            Geom::emitLights(s.lights, s.plan, time, g_cfg.glow->value(), g_cfg.wire->value(), base, focused, tint);
+            const Geom::SWire wire{g_cfg.wire->value() ? Geom::hex(0x6FA882) : base[0], focused[0], g_cfg.wireShade->value()};
+            Geom::emitLights(s.lights, s.plan, time, g_cfg.glow->value(), wire, base, focused, tint);
             if (rewire) { // the wire is rebuilt only when it changes
                 damage(s.covered);
-                Geom::emitWire(s.wire, s.plan, s.windows, g_cfg.wire->value(), focused[0], tint);
+                Geom::emitWire(s.wire, s.plan, s.windows, wire, tint);
                 s.covered.clear();
                 cover(s.covered, s.wire, origin);
                 cover(s.covered, s.lights, origin);
@@ -437,7 +438,8 @@ namespace Garland {
         add(g_cfg.dim = makeShared<CFloatValue>("plugin:xmas:garland_focus_dim", "how much lamps away from focus dim", 0.25F, SFloatValueOptions{.min = 0.F, .max = 1.F}));
         add(g_cfg.floating = makeShared<CBoolValue>("plugin:xmas:garland_floating", "floating windows get their own garland", true));
         add(g_cfg.glow = makeShared<CFloatValue>("plugin:xmas:garland_glow", "halo strength", 0.55F, SFloatValueOptions{.min = 0.F, .max = 1.F}));
-        add(g_cfg.wire = makeShared<CIntValue>("plugin:xmas:garland_wire", "0 copper, 1 dark green", 0, SIntValueOptions{.min = 0, .max = 1}));
+        add(g_cfg.wire = makeShared<CIntValue>("plugin:xmas:garland_wire", "0 the hue of the lamps, 1 dark green", 0, SIntValueOptions{.min = 0, .max = 1}));
+        add(g_cfg.wireShade = makeShared<CFloatValue>("plugin:xmas:garland_wire_shade", "wire brightness relative to its lamps", 0.4F, SFloatValueOptions{.min = 0.05F, .max = 1.F}));
         add(g_cfg.seed = makeShared<CIntValue>("plugin:xmas:garland_seed", "rehang variant", 4, SIntValueOptions{.min = 0, .max = 9999}));
         add(g_cfg.fps = makeShared<CIntValue>("plugin:xmas:garland_fps", "light animation rate", 10, SIntValueOptions{.min = 5, .max = 60}));
     }

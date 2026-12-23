@@ -52,7 +52,8 @@ hl.config({ plugin = { xmas = {
     garland_focus_dim   = 0.25,  -- 0..1, how much lamps away from the focus dim
     garland_floating    = true,  -- floating windows get their own garland
     garland_glow        = 0.55,  -- 0..1
-    garland_wire        = 0,     -- 0 copper, 1 green
+    garland_wire        = 0,     -- 0 the hue of the lamps, 1 green
+    garland_wire_shade  = 0.4,   -- 0.05..1, how dark the wire is
     garland_seed        = 4,     -- 0..9999, another way of hanging it
     garland_fps         = 10,    -- 5..60
 }}})
