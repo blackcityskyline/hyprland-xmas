@@ -42,14 +42,14 @@ class CPile {
 
     // A rounded scoop at x whose bottom is `level` px above the ledge.
     // Takes out what stands higher and returns it, px².
-    float dig(float x, float level) {
-        constexpr float R   = 14;
-        float           cut = 0;
+    float dig(float x, float level, float radius = 14.F) {
+        const float R   = std::max(radius, 1.F);
+        float       cut = 0;
         for (size_t i = 0; i < m_h.size(); ++i) {
             const float dx = (i * COL - x) / R;
             if (std::abs(dx) > 1)
                 continue;
-            const float floor = level + dx * dx * 7;
+            const float floor = level + dx * dx * 7 * (R / 14.F);
             if (m_h[i] <= floor)
                 continue;
             const float take = (m_h[i] - floor) * 0.92F; // snow never comes off quite clean

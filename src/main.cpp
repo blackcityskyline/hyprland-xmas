@@ -30,6 +30,7 @@
 #include "garland.hpp"
 #include "surfaces.hpp"
 #include "spin.hpp"
+#include "shovel.hpp"
 
 extern "C" {
 #include <lua.h>
@@ -447,11 +448,13 @@ namespace {
                         stepFlakes(mon, std::min(dt, 0.1F), time);
                 }
                 g_state.lastCursor = cursor;
+                Shovel::update(cursor.x, cursor.y, std::min(dt, 0.1F));
                 Drifts::step(std::min(dt, 0.1F), cursor);
                 Surfaces::step(std::min(dt, 0.1F), cursor);
                 Glints::step(std::min(dt, 0.1F));
             }
         } else {
+            Shovel::reset();
             Drifts::clear();
             Surfaces::clear();
             Glints::clear();

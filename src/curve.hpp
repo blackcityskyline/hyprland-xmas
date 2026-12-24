@@ -138,17 +138,18 @@ class CCurvePile {
     }
 
     // A blade at x, `cursorY` above the contour: scoops a rounded hollow.
-    bool shovel(float x, float cursorY, std::vector<SSpill>& spills) {
+    bool shovel(float x, float cursorY, std::vector<SSpill>& spills, float radius = 14.F) {
         bool any = false;
+        const float R = std::max(radius, 1.F);
         for (size_t i = 0; i < m_p.size(); ++i) {
             const auto& p = m_p[i];
-            const float dx = (p.x - x) / 14;
+            const float dx = (p.x - x) / R;
             if (std::abs(dx) > 1)
                 continue;
             const float above = p.y - cursorY;
             if (above < -8 || above > m_max * 2 + 6)
                 continue;
-            const float level = std::max(above, 0.F) + dx * dx * 7;
+            const float level = std::max(above, 0.F) + dx * dx * 7 * (R / 14.F);
             if (m_h[i] <= level)
                 continue;
             const float cut = (m_h[i] - level) * 0.92F; // never comes off quite clean

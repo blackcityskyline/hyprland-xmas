@@ -3,6 +3,7 @@
 #include "glints.hpp"
 #include "smooth.hpp"
 #include "drifts.hpp"
+#include "shovel.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -1263,7 +1264,8 @@ namespace Surfaces {
                         continue;
                     const float gx = (cursor.x - s.dox) / s.dsx * s.dw;
                     const float gy = (cursor.y - s.doy) / s.dsy * s.dh;
-                    const float rad = (10.F + std::abs(moved.x) * 0.5F) / kDepCell;
+                    const float scale = Shovel::scale();
+                    const float rad = (10.F + std::abs(moved.x) * 0.5F) * scale / kDepCell;
                     const int   R   = static_cast<int>(std::ceil(rad));
                     bool        any = false;
                     float       spill = 0;
@@ -1286,6 +1288,7 @@ namespace Surfaces {
                             }
                         }
                     if (any) {
+                        Shovel::hit();
                         ++s.depVer;
                         const float reach = (R + 1) * kDepCell;
                         g_pHyprRenderer->damageBox({cursor.x - reach, cursor.y - reach, reach * 2, reach * 2});
@@ -1306,13 +1309,16 @@ namespace Surfaces {
                     const int steps = std::max(1, static_cast<int>(std::abs(moved.x) / 8));
                     std::vector<CCurvePile::SSpill> spills;
                     bool changed = false;
+                    const float scale = Shovel::scale();
                     for (int i = 1; i <= steps; ++i)
-                        changed |= s.pile.shovel(cursor.x - moved.x + moved.x * i / steps, cursor.y, spills);
+                        changed |= s.pile.shovel(cursor.x - moved.x + moved.x * i / steps, cursor.y, spills, 14.F * scale);
                     if (!changed)
                         continue;
+                    Shovel::hit();
                     s.dirty = true;
-                    std::erase_if(s.patches, [&](const SPatch& p) { return std::hypot(p.x - cursor.x, p.y - cursor.y) < 18 + std::abs(moved.x) * 0.5F; });
-                    Glints::forget(glintId(s), cursor.x, 18 + std::abs(moved.x));
+                    const float sweep = (18.F + std::abs(moved.x) * 0.5F) * scale;
+                    std::erase_if(s.patches, [&](const SPatch& p) { return std::hypot(p.x - cursor.x, p.y - cursor.y) < sweep; });
+                    Glints::forget(glintId(s), cursor.x, sweep);
                     for (const auto& sp : spills) {
                         s.spillAcc += sp.h;
                         if (s.spillAcc >= 1.2F) {

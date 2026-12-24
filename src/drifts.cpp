@@ -1,4 +1,5 @@
 #include "drifts.hpp"
+#include "shovel.hpp"
 #include "glints.hpp"
 #include "pile.hpp"
 #include "smooth.hpp"
@@ -123,8 +124,10 @@ namespace {
         const auto moved = cursor - g.cursor;
         if (std::abs(moved.x) < 0.5 || std::abs(moved.x) > 250)
             return;
+        const float scale = Shovel::scale();
+        const float zone  = 14.F * scale;
         const float x = cursor.x - l.box.x, above = l.box.y + l.box.h - cursor.y;
-        if (x < -14 || x > l.box.w + 14 || above < -8 || above > l.pile.maxHeight() * 2 + 6)
+        if (x < -zone || x > l.box.w + zone || above < -8 || above > l.pile.maxHeight() * 2 + 6 * scale)
             return;
         const int   dir   = moved.x > 0 ? 1 : -1;
         const float level = std::max(above, 0.F);
@@ -135,11 +138,12 @@ namespace {
         const int steps = std::max(1, static_cast<int>(std::abs(moved.x) / 6));
         for (int i = 1; i <= steps; ++i) {
             const float at  = x - moved.x + moved.x * i / steps;
-            const float cut = l.pile.dig(at, level);
+            const float cut = l.pile.dig(at, level, zone);
             if (cut <= 0)
                 continue;
+            Shovel::hit();
             l.dirty = true;
-            Glints::forget(glintId(key), l.box.x + at, 18);
+            Glints::forget(glintId(key), l.box.x + at, 18 * scale);
 
             const float spilled = l.pile.push(at, dir, cut * (1 - spray));
             for (float a = cut * spray; a > 0; a -= 6) {
