@@ -1,3 +1,6 @@
 #!/bin/sh
-# skwd postProcessing hook: prepare the freshly applied static wallpaper.
-exec "$HOME/.local/bin/xmas-prep" hook "$@"
+# skwd postProcessing hook: let the drawing transition finish first (the
+# SegFormer field preparation is CPU-heavy and would starve its frames), then
+# prepare the freshly applied static wallpaper at low priority.
+sleep "${XMAS_SKWD_HOOK_DELAY:-7}"
+exec nice -n 19 "$HOME/.local/bin/xmas-prep" hook "$@"
