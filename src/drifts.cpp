@@ -50,6 +50,7 @@ namespace {
         float       area;  // returns to its drift if it falls back onto it
         const void* ledge; // the drift it came from
         int         stage = 0; // which render stage draws it
+        float       squash = 0; // 0 round, 1 a flat sliver
     };
 
     // A flake that has just touched down and is sinking into its drift.
@@ -91,9 +92,9 @@ namespace {
         return {l.box.x - 2, l.box.y + l.box.h - tall, l.box.w + 4, tall + 2};
     }
 
-    void grain(const void* ledge, float x, float y, float vx, float vy, float radius, float life, float area = 0, int stage = 0) {
+    void grain(const void* ledge, float x, float y, float vx, float vy, float radius, float life, float area = 0, int stage = 0, float squash = 0) {
         if (g.grains.size() < 600)
-            g.grains.push_back({x, y, vx, vy, radius, 0, life, area, ledge, stage});
+            g.grains.push_back({x, y, vx, vy, radius, 0, life, area, ledge, stage, squash});
     }
 
     uint64_t glintId(const void* key) {
@@ -434,7 +435,17 @@ namespace Drifts {
     }
 
     void spawnLump(float x, float y, float height, int stage) {
-        grain(nullptr, x, y, (random01() - 0.5F) * 40, random01() * 30, std::clamp(0.8F + height * 0.22F, 1.F, 3.5F), 1.2F, 0, stage);
+        const float h = std::clamp(height, 1.F, 10.F);
+        // one solid chunk, flat and irregular, then powder of every size around it
+        grain(nullptr, x, y, (random01() - 0.5F) * 30, random01() * 22, std::clamp(1.1F + h * 0.3F * (0.45F + random01()), 1.F, 4.6F),
+              0.9F + random01() * 1.3F, 0, stage, 0.35F + random01() * 1.1F);
+        const int powder = 2 + static_cast<int>(h * (0.6F + random01()));
+        for (int i = 0; i < powder; ++i) {
+            const float big = random01() * random01();
+            grain(nullptr, x + (random01() - 0.5F) * (6.F + h * 2.F), y + (random01() - 0.5F) * 9.F, (random01() - 0.5F) * (30.F + 60.F * big),
+                  -random01() * (18.F + 30.F * big), 0.35F + big * 1.9F + random01() * 0.5F, 0.45F + random01() * 1.1F, 0, stage,
+                  random01() * random01() * 1.2F);
+        }
     }
 
     std::array<float, 4> snowColor() {
@@ -483,7 +494,7 @@ namespace Drifts {
         }
         for (const auto& p : g.grains)
             if (p.stage == stage)
-                put(p.x, p.y, p.radius * std::clamp((p.life - p.age) / 0.35F, 0.F, 1.F), 0.72F, 0);
+                put(p.x, p.y, p.radius * std::clamp((p.life - p.age) / 0.35F, 0.F, 1.F), 0.72F, p.squash);
     }
 
     void onPreWindows() {

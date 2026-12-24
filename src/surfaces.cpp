@@ -38,14 +38,16 @@ namespace {
 
     enum eKind : uint8_t { WALL = 0, LAYER_BOTTOM = 1, LAYER_TOP = 2, SCREEN = 3, SPOTS = 4 };
     constexpr bool isLayer(eKind k) { return k == LAYER_BOTTOM || k == LAYER_TOP; }
+    constexpr float kDepCell = 3.F; // logical px per deposit cell
 
     struct SPatch {
         float x, y, r, target, seed;
     };
 
-    struct STip {
-        PHLMONITORREF mon;
-        float x, y, r, w, acc;
+    struct SFilm {
+        GLuint   depTex = 0, fieldTex = 0;
+        int      dw = 0, dh = 0, fw = 0, fh = 0;
+        uint32_t depVer = 0, fieldVer = 0;
     };
 
     struct SField {
@@ -53,6 +55,7 @@ namespace {
         int gw = 0, gh = 0;
         float ox = 0, oy = 0, sx = 0, sy = 0;
         std::vector<uint8_t> w;
+        std::vector<float>   catchP; // per cell, sums to the branch catch share
     };
 
     struct SShelf {
@@ -71,6 +74,13 @@ namespace {
         uint32_t               version = 0;
         uint64_t               glintId = 0;
         std::vector<SPatch>    patches;
+        // continuous wallpaper deposit: monitor logical px / kDepCell
+        int                    dw = 0, dh = 0;
+        float                  dox = 0, doy = 0, dsx = 1, dsy = 1;
+        uint32_t               depVer = 0;
+        std::vector<uint8_t>   dep;
+        std::vector<uint32_t>  hot; // cells that ever got real snow, for glints
+        int                    dY0 = 1 << 30, dY1 = -1; // pending upload rows
         std::array<float, 3>   amb{1, 1, 1}; // scene colour around the contour
         std::chrono::steady_clock::time_point ambAt{};
     };
@@ -105,6 +115,9 @@ namespace {
         SP<Config::Values::CStringValue> wallpaperMode, wallpaperSidecar, layerEdges, layerExclude;
         GLuint                           program = 0, vao = 0, vbo = 0;
         GLuint                           patchProgram = 0, patchVao = 0, patchVbo = 0;
+        GLuint                           filmProgram = 0, filmVao = 0, noiseTex = 0;
+        std::unordered_map<int64_t, SFilm> films;
+        uint32_t                         fieldVersion = 1;
         std::vector<SShelf>              shelves;
         std::string                      loadedPath, lastMode;
         std::filesystem::file_time_type  stamp{};
@@ -114,9 +127,53 @@ namespace {
         std::chrono::steady_clock::time_point lastCheck{};
         Vector2D                         cursor;
         std::unordered_map<const void*, SAlpha> alphas;
-        std::vector<STip>                       tips;
         std::vector<SField>                     fields;
     } g;
+
+    GLuint makeNoiseTex() {
+        constexpr int      N = 256;
+        std::vector<float> a(N * N);
+        uint32_t           st = 0x9e3779b9u;
+        for (auto& v : a) {
+            st = st * 1664525u + 1013904223u;
+            v  = (st >> 8) / 16777216.0F;
+        }
+        std::vector<float> b(N * N);
+        for (int pass = 0; pass < 3; ++pass) {
+            for (int y = 0; y < N; ++y)
+                for (int x = 0; x < N; ++x) {
+                    float acc = 0;
+                    for (int k = -2; k <= 2; ++k)
+                        acc += a[y * N + (x + k + N) % N];
+                    b[y * N + x] = acc / 5;
+                }
+            for (int y = 0; y < N; ++y)
+                for (int x = 0; x < N; ++x) {
+                    float acc = 0;
+                    for (int k = -2; k <= 2; ++k)
+                        acc += b[((y + k + N) % N) * N + x];
+                    a[y * N + x] = acc / 5;
+                }
+        }
+        float lo = 1, hi = 0;
+        for (const float v : a) {
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+        std::vector<uint8_t> px(N * N);
+        for (size_t i = 0; i < a.size(); ++i)
+            px[i] = static_cast<uint8_t>(std::clamp((a[i] - lo) / std::max(hi - lo, 1e-6F), 0.F, 1.F) * 255.F);
+        GLuint tex = 0;
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, N, N, 0, GL_RED, GL_UNSIGNED_BYTE, px.data());
+        return tex;
+    }
 
     std::string expandPath(std::string s) {
         if (!s.empty() && s[0] == '~') {
@@ -492,8 +549,8 @@ namespace {
             } else
                 ++it;
         }
-        g.tips.clear();
         g.fields.clear();
+        ++g.fieldVersion;
         g.loadedPath = path;
         g.haveStamp  = false;
         if (path.empty())
@@ -569,27 +626,7 @@ namespace {
                     g.shelves.push_back(std::move(s));
             }
 
-            const bool hasSpots = jj->contains("spots") && (*jj)["spots"].is_array() && !(*jj)["spots"].empty();
-            const bool hasField = jj->contains("snow_field") && (*jj)["snow_field"].is_object();
-            if (hasSpots || hasField) {
-                SShelf s;
-                s.mon   = mon;
-                s.owner = mon.get();
-                s.kind  = SPOTS;
-                s.visible = true;
-                s.box   = {mon->m_position.x, mon->m_position.y, mon->m_size.x, mon->m_size.y};
-                g.shelves.push_back(std::move(s));
-            }
-            if (hasSpots) {
-                for (const auto& sp : (*jj)["spots"]) {
-                    if (!sp.is_array() || sp.size() < 4)
-                        continue;
-                    const float nx = sp[0].get<float>(), ny = sp[1].get<float>(), nr = sp[2].get<float>(), nw = sp[3].get<float>();
-                    g.tips.push_back({mon, mon->m_position.x + ox + nx * sx, mon->m_position.y + oy + ny * sy,
-                                      std::max(4.F, nr * sx), std::clamp(nw, 0.1F, 1.0F), 0});
-                }
-            }
-            if (hasField) {
+            if (jj->contains("snow_field") && (*jj)["snow_field"].is_object()) {
                 const auto& jf = (*jj)["snow_field"];
                 if (jf.contains("w") && jf.contains("h") && jf.contains("data") && jf["data"].is_array()) {
                     SField f;
@@ -601,7 +638,38 @@ namespace {
                         f.w.reserve(f.gw * f.gh);
                         for (const auto& v : jf["data"])
                             f.w.push_back(static_cast<uint8_t>(std::clamp(v.get<int>(), 0, 255)));
+                        // per-cell catch sums to one share per branch crossing, spread
+                        // along the whole branch: no row is favoured, no stripes
+                        f.catchP.assign(f.w.size(), 0.F);
+                        for (int cx = 0; cx < f.gw; ++cx)
+                            for (int r = 0; r < f.gh;) {
+                                if (f.w[r * f.gw + cx] == 0) {
+                                    ++r;
+                                    continue;
+                                }
+                                int e = r, sum = 0;
+                                for (; e < f.gh && f.w[e * f.gw + cx] > 0; ++e)
+                                    sum += f.w[e * f.gw + cx];
+                                const float target = std::min(0.5F, 0.16F + 0.40F * (sum / (255.F * (e - r))));
+                                for (int q = r; q < e; ++q)
+                                    f.catchP[q * f.gw + cx] = target * f.w[q * f.gw + cx] / sum;
+                                r = e;
+                            }
                         g.fields.push_back(std::move(f));
+                        SShelf s;
+                        s.mon     = mon;
+                        s.owner   = mon.get();
+                        s.kind    = SPOTS;
+                        s.visible = true;
+                        s.box     = {mon->m_position.x, mon->m_position.y, mon->m_size.x, mon->m_size.y};
+                        s.dox     = mon->m_position.x;
+                        s.doy     = mon->m_position.y;
+                        s.dsx     = mon->m_size.x;
+                        s.dsy     = mon->m_size.y;
+                        s.dw      = std::max(1, static_cast<int>(std::ceil(s.dsx / kDepCell)));
+                        s.dh      = std::max(1, static_cast<int>(std::ceil(s.dsy / kDepCell)));
+                        s.dep.assign(static_cast<size_t>(s.dw) * s.dh, 0);
+                        g.shelves.push_back(std::move(s));
                     }
                 }
             }
@@ -628,6 +696,7 @@ namespace {
             return;
         g.layout = lay;
         loadWallpaper();
+        damageAll();
     }
 
     void makeLayerShelves(float dt, const std::string& edges) {
@@ -799,6 +868,128 @@ namespace {
         s.ambAt = now;
     }
 
+    // One pass over the whole monitor: thin film on the prepared field plus the
+    // accumulated deposit, composited in a single shader instead of stacked blobs.
+    void drawFilm(Render::CRenderContext& ctx, PHLMONITOR mon) {
+        if (!g.filmProgram)
+            return;
+        SShelf* shelf = nullptr;
+        for (auto& s : g.shelves)
+            if (s.kind == SPOTS && s.owner == mon.get() && s.visible && s.dw > 0) {
+                shelf = &s;
+                break;
+            }
+        if (!shelf)
+            return;
+        SField* field = nullptr;
+        for (auto& f : g.fields)
+            if (f.mon.lock().get() == mon.get()) {
+                field = &f;
+                break;
+            }
+        const bool hasField = field && field->gw > 0;
+
+        auto& film = g.films[mon->m_id];
+        GLint prevProgram = 0, prevVao = 0, prevTex = 0, prevActive = 0;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
+        glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActive);
+        glActiveTexture(GL_TEXTURE0);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+        if (!film.depTex || film.dw != shelf->dw || film.dh != shelf->dh) {
+            if (film.depTex)
+                glDeleteTextures(1, &film.depTex);
+            glGenTextures(1, &film.depTex);
+            glBindTexture(GL_TEXTURE_2D, film.depTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, shelf->dw, shelf->dh, 0, GL_RED, GL_UNSIGNED_BYTE, nullptr);
+            film.dw = shelf->dw;
+            film.dh = shelf->dh;
+            film.depVer = ~0u;
+            shelf->dY0 = 0;
+            shelf->dY1 = shelf->dh - 1;
+        }
+        glBindTexture(GL_TEXTURE_2D, film.depTex);
+        if (film.depVer != shelf->depVer) {
+            if (shelf->dY1 >= shelf->dY0) {
+                const int y0 = std::clamp(shelf->dY0, 0, shelf->dh - 1), y1 = std::clamp(shelf->dY1, 0, shelf->dh - 1);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, shelf->dw, y1 - y0 + 1, GL_RED, GL_UNSIGNED_BYTE,
+                                shelf->dep.data() + static_cast<size_t>(y0) * shelf->dw);
+            }
+            shelf->dY0 = 1 << 30;
+            shelf->dY1 = -1;
+            film.depVer = shelf->depVer;
+        }
+        if (hasField) {
+            if (!film.fieldTex || film.fw != field->gw || film.fh != field->gh) {
+                if (film.fieldTex)
+                    glDeleteTextures(1, &film.fieldTex);
+                glGenTextures(1, &film.fieldTex);
+                glBindTexture(GL_TEXTURE_2D, film.fieldTex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, field->gw, field->gh, 0, GL_RED, GL_UNSIGNED_BYTE, field->w.data());
+                film.fw = field->gw;
+                film.fh = field->gh;
+                film.fieldVer = g.fieldVersion;
+            } else if (film.fieldVer != g.fieldVersion) {
+                glBindTexture(GL_TEXTURE_2D, film.fieldTex);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, field->gw, field->gh, GL_RED, GL_UNSIGNED_BYTE, field->w.data());
+                film.fieldVer = g.fieldVersion;
+            }
+        }
+
+        g_pHyprOpenGL->blend(true);
+        glUseProgram(g.filmProgram);
+        glBindVertexArray(g.filmVao);
+        glUniform1i(glGetUniformLocation(g.filmProgram, "uDep"), 0);
+        glUniform2f(glGetUniformLocation(g.filmProgram, "uDepGrid"), shelf->dw, shelf->dh);
+        glUniform2f(glGetUniformLocation(g.filmProgram, "uSize"), mon->m_size.x, mon->m_size.y);
+        glUniform2f(glGetUniformLocation(g.filmProgram, "uRes"), mon->m_pixelSize.x, mon->m_pixelSize.y);
+        glUniform1f(glGetUniformLocation(g.filmProgram, "uScale"), mon->m_scale);
+        const auto snow  = Drifts::snowColor();
+        const auto shade = Drifts::shadeColor();
+        glUniform4fv(glGetUniformLocation(g.filmProgram, "uSnow"), 1, snow.data());
+        glUniform3fv(glGetUniformLocation(g.filmProgram, "uShade"), 1, shade.data());
+        glUniform3fv(glGetUniformLocation(g.filmProgram, "uAmb"), 1, shelf->amb.data());
+        glUniform1f(glGetUniformLocation(g.filmProgram, "uAmbient"), Drifts::ambient());
+        glUniform1f(glGetUniformLocation(g.filmProgram, "uHasField"), hasField ? 1.F : 0.F);
+        if (hasField) {
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, film.fieldTex);
+            glUniform1i(glGetUniformLocation(g.filmProgram, "uField"), 1);
+            glUniform2f(glGetUniformLocation(g.filmProgram, "uFieldOffset"), field->ox, field->oy);
+            glUniform2f(glGetUniformLocation(g.filmProgram, "uFieldSpan"), field->sx, field->sy);
+        }
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, g.noiseTex);
+        glUniform1i(glGetUniformLocation(g.filmProgram, "uNoise"), 2);
+        for (const auto& rect : ctx.m_data.damage.getRects()) {
+            g_pHyprOpenGL->scissor(ctx, &rect);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+        g_pHyprOpenGL->disableScissor();
+
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, prevTex);
+        glActiveTexture(prevActive);
+        glBindVertexArray(prevVao);
+        glUseProgram(prevProgram);
+
+        Glints::draw(ctx, mon, glintId(*shelf));
+    }
+
     class CShelfPassElement : public IPassElement {
       public:
         explicit CShelfPassElement(int stage) : m_stage(stage) {}
@@ -807,6 +998,9 @@ namespace {
             const auto mon = ctx.m_data.pMonitor.lock();
             if (!mon || !g.program)
                 return {};
+
+            if (m_stage == WALL)
+                drawFilm(ctx, mon);
 
             static std::vector<SPatchGPU> patches;
             patches.clear();
@@ -894,9 +1088,10 @@ namespace Surfaces {
         add(g.layerExclude = makeShared<CStringValue>("plugin:xmas:layer_exclude", "comma separated layer namespaces to ignore", "skwd-paper,depthscape:,wallpaper"));
     }
 
-    void initGL(GLuint program, GLuint patchProgram) {
+    void initGL(GLuint program, GLuint patchProgram, GLuint filmProgram) {
         g.program      = program;
         g.patchProgram = patchProgram;
+        g.filmProgram  = filmProgram;
         GLint prevVao = 0;
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
         glGenVertexArrays(1, &g.vao);
@@ -925,12 +1120,27 @@ namespace Surfaces {
         glEnableVertexAttribArray(1);
         glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(SPatchGPU), reinterpret_cast<void*>(offsetof(SPatchGPU, ar)));
         glVertexAttribDivisor(1, 1);
+        glGenVertexArrays(1, &g.filmVao);
+        g.noiseTex = makeNoiseTex();
         glBindVertexArray(prevVao);
     }
 
     void exitGL() {
         glDeleteProgram(g.program);
         glDeleteProgram(g.patchProgram);
+        glDeleteProgram(g.filmProgram);
+        glDeleteVertexArrays(1, &g.filmVao);
+        glDeleteTextures(1, &g.noiseTex);
+        for (auto& [id, f] : g.films) {
+            if (f.depTex)
+                glDeleteTextures(1, &f.depTex);
+            if (f.fieldTex)
+                glDeleteTextures(1, &f.fieldTex);
+        }
+        g.films.clear();
+        g.filmProgram = 0;
+        g.filmVao = 0;
+        g.noiseTex = 0;
         glDeleteVertexArrays(1, &g.vao);
         glDeleteBuffers(1, &g.vbo);
         glDeleteVertexArrays(1, &g.patchVao);
@@ -1049,6 +1259,43 @@ namespace Surfaces {
             // the cursor ploughs a shelf the same way it ploughs window drifts
             if (std::abs(moved.x) > 0.5F && std::abs(moved.x) < 250.F) {
                 for (auto& s : g.shelves) {
+                    if (s.kind != SPOTS || !s.visible || s.dep.empty())
+                        continue;
+                    const float gx = (cursor.x - s.dox) / s.dsx * s.dw;
+                    const float gy = (cursor.y - s.doy) / s.dsy * s.dh;
+                    const float rad = (10.F + std::abs(moved.x) * 0.5F) / kDepCell;
+                    const int   R   = static_cast<int>(std::ceil(rad));
+                    bool        any = false;
+                    float       spill = 0;
+                    for (int dy = -R; dy <= R; ++dy)
+                        for (int dx = -R; dx <= R; ++dx) {
+                            const int xx = static_cast<int>(gx) + dx, yy = static_cast<int>(gy) + dy;
+                            if (xx < 0 || yy < 0 || xx >= s.dw || yy >= s.dh)
+                                continue;
+                            const float d = std::hypot(dx, dy) / rad;
+                            if (d >= 1.F)
+                                continue;
+                            auto& c = s.dep[static_cast<size_t>(yy) * s.dw + xx];
+                            const int cut = static_cast<int>(c * 0.9F * (1.F - d));
+                            if (cut > 0) {
+                                c = static_cast<uint8_t>(c - cut);
+                                spill += cut / 255.F * kDepCell;
+                                s.dY0 = std::min(s.dY0, yy);
+                                s.dY1 = std::max(s.dY1, yy);
+                                any = true;
+                            }
+                        }
+                    if (any) {
+                        ++s.depVer;
+                        const float reach = (R + 1) * kDepCell;
+                        g_pHyprRenderer->damageBox({cursor.x - reach, cursor.y - reach, reach * 2, reach * 2});
+                        Glints::forget(glintId(s), cursor.x, reach);
+                        for (; spill >= 1.2F; spill -= 1.2F) // what the cursor scoops falls off, same as on layers
+                            Drifts::spawnLump(cursor.x + ((rand() % 200) - 100) / 10.F, cursor.y - (rand() % 12) / 2.F,
+                                              std::min(spill, 10.F), 1);
+                    }
+                }
+                for (auto& s : g.shelves) {
                     if (!s.visible || s.pile.points().size() < 2)
                         continue;
                     const auto mon = s.mon.lock();
@@ -1078,6 +1325,22 @@ namespace Surfaces {
         }
 
         for (auto& s : g.shelves) {
+            if (s.kind == SPOTS) {
+                if (s.visible && !s.hot.empty())
+                    Glints::sprinkle(glintId(s), 800.F, dt, [&s](float& x, float& y) {
+                        for (int tries = 0; tries < 6; ++tries) {
+                            const uint32_t i = s.hot[rand() % s.hot.size()];
+                            if (i >= s.dep.size() || s.dep[i] < 30)
+                                continue;
+                            const int cx = i % s.dw, cy = i / s.dw;
+                            x = s.dox + (cx + 0.5F) * s.dsx / s.dw;
+                            y = s.doy + (cy + 0.5F) * s.dsy / s.dh;
+                            return true;
+                        }
+                        return false;
+                    });
+                continue;
+            }
             for (auto& p : s.patches)
                 if (p.r < p.target) {
                     p.r = std::min(p.target, p.r + dt * 0.85F);
@@ -1105,8 +1368,6 @@ namespace Surfaces {
         const auto& p = s.pile.points();
         if (hit < 0 || static_cast<size_t>(hit) >= p.size())
             return;
-        if (s.patches.size() > 260)
-            s.patches.erase(s.patches.begin(), s.patches.begin() + 40);
         const auto& q = p[hit];
         const float tx = -q.ny, ty = q.nx;
         const float h  = s.pile.heights()[hit];
@@ -1116,95 +1377,92 @@ namespace Surfaces {
             const float tan  = ((rand() % 1000) / 1000.F - 0.5F) * (7.F + radius * 1.5F);
             const float out  = ((rand() % 1000) / 1000.F) * (2.0F + std::min(h, 12.F) * 0.45F) - 2.5F;
             const float size = (1.8F + std::min(h, 14.F) * 0.22F + radius * 0.35F) * (0.65F + 0.55F * rnd);
-            s.patches.push_back({q.x + tx * tan + q.nx * out, q.y + ty * tan + q.ny * out, 0.55F, std::clamp(size, 2.0F, 8.5F), rnd});
+            const float x = q.x + tx * tan + q.nx * out, y = q.y + ty * tan + q.ny * out;
+            // never drop older snow: a full shelf hardens the nearest pile instead
+            if (s.patches.size() >= 600) {
+                auto  best = s.patches.begin();
+                float bd   = 1e9F;
+                for (auto it = s.patches.begin(); it != s.patches.end(); ++it) {
+                    const float d = std::hypot(it->x - x, it->y - y);
+                    if (d < bd) {
+                        bd   = d;
+                        best = it;
+                    }
+                }
+                best->target = std::min(10.F, best->target + 0.5F);
+                continue;
+            }
+            s.patches.push_back({x, y, 0.55F, std::clamp(size, 2.0F, 8.5F), rnd});
         }
     }
 
-    bool land(float x, float y0, float y1, float radius) {
-        if (!g.fields.empty()) {
-            for (const auto& f : g.fields) {
-                const auto mon = f.mon.lock();
-                if (!mon || !wallpaperCanGrow(mon) || coveredByWindow(mon, x, y1))
+    // The flake itself lands in the deposit grid, at exactly the point it touched.
+    void deposit(SShelf& s, float x, float y, float radius) {
+        if (s.dep.empty())
+            return;
+        const float fx = (x - s.dox) / s.dsx * s.dw;
+        const float fy = (y - s.doy) / s.dsy * s.dh;
+        const float rc = std::clamp(radius * 0.6F, 1.0F, 2.4F);
+        const int   R  = static_cast<int>(std::ceil(rc * 1.8F));
+        const int   cx = static_cast<int>(fx), cy = static_cast<int>(fy);
+        for (int dy = -R; dy <= R; ++dy) {
+            const int yy = cy + dy;
+            if (yy < 0 || yy >= s.dh)
+                continue;
+            for (int dx = -R; dx <= R; ++dx) {
+                const int xx = cx + dx;
+                if (xx < 0 || xx >= s.dw)
                     continue;
-                const float u = (x - mon->m_position.x - f.ox) / f.sx;
-                const float v = (y1 - mon->m_position.y - f.oy) / f.sy;
-                if (u < 0 || u >= 1 || v < 0 || v >= 1)
+                const float d2 = (dx * dx + dy * dy) / (rc * rc);
+                if (d2 > 3.F)
                     continue;
-                const int cx = std::min(f.gw - 1, static_cast<int>(u * f.gw));
-                const int cy = std::min(f.gh - 1, static_cast<int>(v * f.gh));
-                const int wv = f.w[cy * f.gw + cx];
-                const float cellH = std::max(1.F, f.sy / f.gh);
-                const float prob  = (wv / 255.F) * std::clamp((y1 - y0) / cellH, 0.F, 1.F);
-                if (prob <= 0.F || (rand() % 10000) / 10000.F >= prob)
-                    continue;
-                SShelf* sh = nullptr;
-                for (auto& s : g.shelves)
-                    if (s.kind == SPOTS && s.owner == mon.get()) {
-                        sh = &s;
-                        break;
-                    }
-                if (!sh)
-                    continue;
-                bool grown = false;
-                for (auto& p : sh->patches)
-                    if (std::hypot(p.x - x, p.y - y1) < std::max(9.5F, p.r * 1.75F)) {
-                        p.target = std::min(13.5F, p.target + 0.58F);
-                        p.x += (x - p.x) * 0.07F;
-                        p.y += (y1 - p.y) * 0.07F;
-                        grown = true;
-                        break;
-                    }
-                if (!grown && sh->patches.size() > 1400) {
-                    auto best = sh->patches.begin();
-                    float bd = 1e9F;
-                    for (auto it = sh->patches.begin(); it != sh->patches.end(); ++it) {
-                        const float d = std::hypot(it->x - x, it->y - y1);
-                        if (d < bd) { bd = d; best = it; }
-                    }
-                    best->target = std::min(13.5F, best->target + 0.4F);
-                    grown = true;
+                const size_t idx = static_cast<size_t>(yy) * s.dw + xx;
+                auto&        c   = s.dep[idx];
+                c = static_cast<uint8_t>(std::min(255, c + static_cast<int>(44.F * std::exp(-d2) + 0.5F)));
+                if (c >= 40) {
+                    if (s.hot.size() < 4096)
+                        s.hot.push_back(idx);
+                    else
+                        s.hot[rand() % 4096] = idx;
                 }
-                if (!grown)
-                    sh->patches.push_back({x, y1, 0.45F, std::clamp(radius * 1.0F + 0.8F, 1.7F, 4.2F), (rand() % 1000) / 1000.F});
-                sh->dirty = true;
-                return true;
             }
-            return false;
         }
-        if (!g.tips.empty()) {
-            for (const auto& tip : g.tips) {
-                const auto mon = tip.mon.lock();
-                if (!mon || !wallpaperCanGrow(mon) || coveredByWindow(mon, x, y1))
+        s.dY0 = std::max(0, std::min(s.dY0, cy - R));
+        s.dY1 = std::min(s.dh - 1, std::max(s.dY1, cy + R));
+        ++s.depVer;
+        const float reach = (R + 1) * kDepCell;
+        g_pHyprRenderer->damageBox({x - reach, y - reach, reach * 2, reach * 2});
+    }
+
+    bool land(float x, float y0, float y1, float radius) {
+        for (const auto& f : g.fields) {
+            const auto mon = f.mon.lock();
+            if (!mon || !wallpaperCanGrow(mon) || coveredByWindow(mon, x, y1))
+                continue;
+            const float u = (x - mon->m_position.x - f.ox) / f.sx;
+            if (u < 0 || u >= 1)
+                continue;
+            const float v0 = (y0 - mon->m_position.y - f.oy) / f.sy;
+            const float v1 = (y1 - mon->m_position.y - f.oy) / f.sy;
+            if (v1 < 0 || v0 >= 1)
+                continue;
+            const int cx = std::min(f.gw - 1, static_cast<int>(u * f.gw));
+            const int r0 = std::clamp(static_cast<int>(std::floor(v0 * f.gh)), 0, f.gh - 1);
+            const int r1 = std::clamp(static_cast<int>(std::floor(v1 * f.gh)), 0, f.gh - 1);
+            // a bounded share per branch: each row has its own small chance,
+            // summing to the branch's catch, and the flake lands where it really is
+            const int rStart = v0 < 0 ? 0 : r0 + 1;
+            for (int r = rStart; r <= r1; ++r) {
+                const float p = f.catchP[r * f.gw + cx];
+                if (p <= 0.F || (rand() % 10000) / 10000.F >= p)
                     continue;
-                const float dx = (x - tip.x) / tip.r, dy = (y1 - tip.y) / (tip.r * 0.75F);
-                if (dx * dx + dy * dy > 1.0F || rand() % 2)
-                    continue;
-                SShelf* sh = nullptr;
                 for (auto& s : g.shelves)
                     if (s.kind == SPOTS && s.owner == mon.get()) {
-                        sh = &s;
-                        break;
+                        deposit(s, x, y1, radius);
+                        return true;
                     }
-                if (!sh)
-                    continue;
-                if (sh->patches.size() > 700)
-                    sh->patches.erase(sh->patches.begin(), sh->patches.begin() + 80);
-                const float maxR = std::clamp(tip.r * 0.8F, 3.F, 11.F);
-                bool grown = false;
-                for (auto& p : sh->patches)
-                    if (std::hypot(p.x - x, p.y - y1) < std::max(7.F, p.r * 1.4F)) {
-                        p.target = std::min(maxR, p.target + 0.65F);
-                        p.x += (x - p.x) * 0.06F;
-                        p.y += (y1 - p.y) * 0.06F;
-                        grown = true;
-                        break;
-                    }
-                if (!grown)
-                    sh->patches.push_back({x, y1, 0.45F, std::clamp(radius * 1.1F + 0.8F, 1.6F, 4.5F), (rand() % 1000) / 1000.F});
-                sh->dirty = true;
-                return true;
+                break;
             }
-            return false;
         }
         for (auto& s : g.shelves) {
             if (!s.visible || s.still < 0.5F || s.pile.points().size() < 2)
@@ -1214,7 +1472,7 @@ namespace Surfaces {
                 continue;
             if (s.kind == WALL && !wallpaperCanGrow(mon))
                 continue;
-            if (s.kind == WALL && !g.tips.empty())
+            if (s.kind == WALL && !g.fields.empty())
                 continue;
             if ((s.kind == WALL || s.kind == LAYER_BOTTOM) && coveredByWindow(mon, x, y1))
                 continue;
@@ -1264,7 +1522,7 @@ namespace Surfaces {
 
         bool any = false;
         for (const auto& s : g.shelves) {
-            if (!s.visible || !(s.kind == want || (want == WALL && s.kind == SPOTS)) || (s.pile.area() <= 0 && s.patches.empty()))
+            if (!s.visible || !(s.kind == want || (want == WALL && s.kind == SPOTS)) || (s.kind != SPOTS && s.pile.area() <= 0 && s.patches.empty()))
                 continue;
             const auto m = s.mon.lock();
             if (m && m.get() == mon.get()) {

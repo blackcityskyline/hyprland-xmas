@@ -18,7 +18,8 @@ void main() {
         a          = 1.0 - smoothstep(r * 0.15, r * 2.1 * arms, l);
     }
     a *= mix(0.45, 0.92, vDepth);
-    a *= 1.0 - smoothstep(0.55, 1.0, squash);
+    if (vMelt > 0.0)
+        a *= 1.0 - smoothstep(0.55, 1.0, squash);
     vec3 rgb = vec3(0.92, 0.96, 1.0);
     if (vMelt > 0.0) { // turns into a water drop: clearer middle, bright rim and a glint
         float wet  = smoothstep(0.0, 0.45, vMelt);

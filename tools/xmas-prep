@@ -129,13 +129,20 @@ def mask_from_drawing(drawing, threshold):
     dth = max(0.02, min(0.08, float(dens.mean()) * 1.6))
     # compare depth to its neighbourhood instead of absolute height:
     # keeps upper/lower branches equal, only locally protruding ones win
-    bg = box_mean(B, max(20, round(w * 0.06)))
-    delta = max(10, round(threshold * 66))
-    mask = G | (((bg - B) > delta) & (dens > dth))
-    protr = np.clip((bg - B) / max(delta, 1.0), 0.0, 1.25)
+    r = max(20, round(w * 0.06))
+    bg = box_mean(B, r)
+    sd = np.sqrt(np.maximum(box_mean(B * B, r) - bg * bg, 1.0))
+    z  = (bg - B) / sd
+    delta = max(0.5, threshold * 1.8)
+    detail = dens > max(0.015, float(np.percentile(dens, 60)))
+    near = np.clip((np.percentile(B, 55) - B) / max(np.percentile(B, 85) - np.percentile(B, 15), 1.0), 0.0, 1.0)
+    mask = G | ((z > delta) & (dens > dth)) | ((near > 0.45) & detail)
+    protr = np.clip(z, 0.0, 2.5)
     lin = np.clip(dens / max(dth, 1e-3), 0.0, 1.4)
-    weight = np.clip(np.maximum(protr * (0.25 + 0.5 * lin), G.astype(np.float32) * 0.85), 0.0, 1.0)
-    print(f"skwd drawing: subject + local depth>{delta} & lineart>{dth:.3f}", file=sys.stderr)
+    weight = np.maximum(np.maximum(protr * (0.25 + 0.5 * lin), G.astype(np.float32) * 0.85), near * detail * 0.6)
+    # relative exposure per image: a sparse wallpaper still reaches full weight
+    weight = np.clip(weight / max(float(np.percentile(weight, 98)), 0.35), 0.0, 1.0)
+    print(f"skwd drawing: subject + local depth z>{delta:.2f} & lineart>{dth:.3f}", file=sys.stderr)
     return Image.fromarray(np.where(mask, 255, 0).astype(np.uint8), mode="L"), weight
 
 
@@ -236,6 +243,24 @@ def skwd_last_wallpaper():
     return None
 
 
+def skwd_fill_mode(path=None):
+    try:
+        out = subprocess.run(["skwd-paper-v2", "status"], capture_output=True, text=True, timeout=5).stdout
+        res = json.loads(out).get("result", {})
+        fallback = None
+        for a in res.get("assignments", []):
+            fm = a.get("fill_mode")
+            if not fm:
+                continue
+            src = (a.get("source") or {}).get("path")
+            if path is None or src is None or Path(src).resolve() == Path(path).resolve():
+                return fm
+            fallback = fallback or fm
+        return fallback
+    except Exception:
+        return None
+
+
 def hook_config_entries():
     try:
         d = json.loads(SKWD_CONFIG.read_text())
@@ -257,16 +282,16 @@ def set_hook(fit=None):
         else:
             fail("hook script missing; run: make install-tool")
     items = [e for e in d.get("postProcessing", []) if HOOK_NAME not in str(e.get("command", ""))]
-    if fit:
+    if fit is not False:
         log = CACHE / "hook.log"
-        cmd = f"{hook} --fit {fit} >> {log} 2>&1 &"
+        cmd = f"{hook}" + (f" --fit {fit}" if fit else "") + f" >> {log} 2>&1 &"
         items.append({"command": cmd, "type": "static"})
     d["postProcessing"] = items
     SKWD_CONFIG.parent.mkdir(parents=True, exist_ok=True)
     tmp = SKWD_CONFIG.with_suffix(".tmp")
     tmp.write_text(json.dumps(d, indent=2, ensure_ascii=False))
     tmp.replace(SKWD_CONFIG)
-    return bool(fit)
+    return fit is not False
 
 
 def status():
@@ -408,13 +433,13 @@ otherwise Depth Anything V2 runs locally (model downloaded once into
         return 0
     if cmd == "install-hook":
         ap = argparse.ArgumentParser(prog="xmas-prep install-hook")
-        ap.add_argument("--fit", default="cover", choices=["cover", "fill", "contain", "fit", "stretch", "center"], help="wallpaper fit mode used by the hook")
+        ap.add_argument("--fit", default=None, choices=["cover", "fill", "contain", "fit", "stretch", "center"], help="force a fit mode; default: read it from skwd status")
         a = ap.parse_args(argv[1:])
         set_hook(a.fit)
         print(f"skwd hook installed: {skwd_last_wallpaper() or 'next static wallpaper'}")
         return 0
     if cmd == "uninstall-hook":
-        set_hook(None)
+        set_hook(False)
         print("skwd hook removed")
         return 0
     if cmd == "hook":
@@ -425,7 +450,7 @@ otherwise Depth Anything V2 runs locally (model downloaded once into
         if wp is None:
             return 0
         if a.fit is None:
-            a.fit = "cover"
+            a.fit = skwd_fill_mode(wp) or "cover"
         return prepare(a, wp)
     ap = argparse.ArgumentParser(prog="xmas-prep prepare", description="Prepare one wallpaper for Hyprland xmas")
     add_prepare_args(ap, image_required=True)
