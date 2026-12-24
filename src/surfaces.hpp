@@ -7,7 +7,7 @@
 // Snow on wallpaper foreground contours and (optionally) Wayland layers.
 namespace Surfaces {
     void initConfig(HANDLE handle);
-    void initGL(GLuint program, GLuint patchProgram, GLuint filmProgram);
+    void initGL(GLuint program, GLuint filmProgram);
     void exitGL();
 
     void step(float dt, const Vector2D& cursor);

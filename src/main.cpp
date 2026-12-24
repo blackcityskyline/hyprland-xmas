@@ -97,14 +97,6 @@ namespace {
 #include "curve.frag"
         ;
 
-    const char* PATCH_VERT =
-#include "patch.vert"
-        ;
-
-    const char* PATCH_FRAG =
-#include "patch.frag"
-        ;
-
     const char* FILM_VERT =
 #include "film.vert"
         ;
@@ -182,7 +174,7 @@ namespace {
         g_state.program = link(VERT, FRAG);
         Garland::initGL(link(PRIM_VERT, PRIM_FRAG));
         Drifts::initGL(link(DRIFT_VERT, DRIFT_FRAG));
-        Surfaces::initGL(link(CURVE_VERT, CURVE_FRAG), link(PATCH_VERT, PATCH_FRAG), link(FILM_VERT, FILM_FRAG));
+        Surfaces::initGL(link(CURVE_VERT, CURVE_FRAG), link(FILM_VERT, FILM_FRAG));
         Glints::initGL(link(GLINT_VERT, GLINT_FRAG));
         GLint prevVao = 0, prevBuffer = 0;
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);

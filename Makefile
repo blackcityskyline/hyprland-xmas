@@ -17,6 +17,7 @@ install-tool:
 test:
 	$(CXX) -std=c++2b -O2 -Wall -Wextra -I src tests/curve_test.cpp -o /tmp/xmas_curve_test && /tmp/xmas_curve_test
 	$(CXX) -std=c++2b -O2 -Wall -Wextra -Wno-missing-field-initializers -I src tests/score_test.cpp -o /tmp/xmas_score_test && /tmp/xmas_score_test
+	$(CXX) -std=c++2b -O2 -Wall -Wextra -I src tests/deposit_test.cpp -o /tmp/xmas_deposit_test && /tmp/xmas_deposit_test
 
 clean:
 	rm -f xmas.so

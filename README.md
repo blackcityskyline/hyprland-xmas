@@ -62,12 +62,12 @@ hl.config({ plugin = { xmas = {
 
     -- snowdrifts on the lower edges of windows
     drifts              = true,  -- they break off when a window moves or closes
-    drift_max           = 16,    -- px, 4..60
+    drift_max           = 22,    -- px, 4..60
     drift_rate          = 1.0,   -- 0..20, how fast they grow
     shovel              = true,  -- the cursor ploughs them
     drift_color         = "rgb(dce3ee)", -- lit side of lying snow
     drift_shade         = "rgb(9aaac6)", -- shaded side
-    drift_opacity       = 0.86,  -- 0.1..1
+    drift_opacity       = 0.96,  -- 0.1..1
     drift_ambient       = 0.5,   -- 0..1, how much snow on wallpaper and layers takes their light
     drift_place         = "window", -- window | screen: drifts on lower window edge or monitor bottom
     glint               = 1.0,   -- 0..5, sparkles catching on lying snow; 0 = none

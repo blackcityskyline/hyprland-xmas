@@ -304,12 +304,12 @@ namespace Drifts {
         const auto add = [handle](SP<IValue> v) { HyprlandAPI::addConfigValueV2(handle, v); };
         add(g_cfg.enabled = makeShared<CBoolValue>("plugin:xmas:drifts", "snow piles up on the lower edges of windows", true));
         add(g_cfg.place = makeShared<CStringValue>("plugin:xmas:drift_place", "where drifts collect: window or screen", "window"));
-        add(g_cfg.max = makeShared<CFloatValue>("plugin:xmas:drift_max", "tallest drift, px", 16.F, SFloatValueOptions{.min = 4.F, .max = 60.F}));
+        add(g_cfg.max = makeShared<CFloatValue>("plugin:xmas:drift_max", "tallest drift, px", 22.F, SFloatValueOptions{.min = 4.F, .max = 60.F}));
         add(g_cfg.rate = makeShared<CFloatValue>("plugin:xmas:drift_rate", "how fast drifts grow", 1.F, SFloatValueOptions{.min = 0.F, .max = 20.F}));
         add(g_cfg.shovel = makeShared<CBoolValue>("plugin:xmas:shovel", "the cursor shovels the drifts", true));
         add(g_cfg.color = makeShared<CColorValue>("plugin:xmas:drift_color", "lit side of lying snow", 0xFFDCE3EE));
         add(g_cfg.shade = makeShared<CColorValue>("plugin:xmas:drift_shade", "shaded side of lying snow", 0xFF9AAAC6));
-        add(g_cfg.opacity = makeShared<CFloatValue>("plugin:xmas:drift_opacity", "how solid lying snow is", 0.86F, SFloatValueOptions{.min = 0.1F, .max = 1.F}));
+        add(g_cfg.opacity = makeShared<CFloatValue>("plugin:xmas:drift_opacity", "how solid lying snow is", 0.96F, SFloatValueOptions{.min = 0.1F, .max = 1.F}));
         add(g_cfg.ambient = makeShared<CFloatValue>("plugin:xmas:drift_ambient", "how much snow takes the light under it", 0.5F, SFloatValueOptions{.min = 0.F, .max = 1.F}));
     }
 
@@ -471,7 +471,7 @@ namespace Drifts {
             if (!l.visible || l.still < 0.5F || x < l.box.x || x > l.box.x + l.box.w)
                 continue;
             const float top = l.box.y + l.box.h - l.pile.height(x - l.box.x);
-            if (y0 >= top || y1 < top || random01() > 0.6F)
+            if (y0 >= top || y1 < top)
                 continue;
             if (g.settling.size() < 200) // about as much snow as the flake itself holds
                 g.settling.push_back({key, x - static_cast<float>(l.box.x), radius, depth, radius * radius * 2.5F * g_cfg.rate->value(), 0});

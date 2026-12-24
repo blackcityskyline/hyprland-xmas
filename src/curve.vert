@@ -14,7 +14,6 @@ out float vUp;
 out float vIn;
 out float vH;
 out vec2  vN;
-out vec2  vPos;
 out vec3  vAmb;
 
 void main() {
@@ -31,7 +30,6 @@ void main() {
     vIn          = inward * uScale;
     vH           = h * uScale;
     vN           = n;
-    vPos         = p + n * up;
     vAmb         = aAmb;
     gl_Position  = vec4(pos / uRes * 2.0 - 1.0, 0.0, 1.0);
 }

@@ -1,5 +1,6 @@
 #include "surfaces.hpp"
 #include "curve.hpp"
+#include "deposit.hpp"
 #include "glints.hpp"
 #include "smooth.hpp"
 #include "drifts.hpp"
@@ -41,14 +42,10 @@ namespace {
     constexpr bool isLayer(eKind k) { return k == LAYER_BOTTOM || k == LAYER_TOP; }
     constexpr float kDepCell = 3.F; // logical px per deposit cell
 
-    struct SPatch {
-        float x, y, r, target, seed;
-    };
-
     struct SFilm {
-        GLuint   depTex = 0, fieldTex = 0;
-        int      dw = 0, dh = 0, fw = 0, fh = 0;
-        uint32_t depVer = 0, fieldVer = 0;
+        GLuint   depTex = 0;
+        int      dw = 0, dh = 0;
+        uint32_t depVer = 0;
     };
 
     struct SField {
@@ -74,7 +71,6 @@ namespace {
         float                  spillAcc = 0;
         uint32_t               version = 0;
         uint64_t               glintId = 0;
-        std::vector<SPatch>    patches;
         // continuous wallpaper deposit: monitor logical px / kDepCell
         int                    dw = 0, dh = 0;
         float                  dox = 0, doy = 0, dsx = 1, dsy = 1;
@@ -91,11 +87,6 @@ namespace {
         float x1, y1, nx1, ny1;
         float h0, h1;
         float r, g, b;
-    };
-
-    struct SPatchGPU {
-        float x, y, r, seed;
-        float ar, ag, ab;
     };
 
     struct SAlpha {
@@ -115,10 +106,8 @@ namespace {
         SP<Config::Values::CFloatValue>  layerRounding;
         SP<Config::Values::CStringValue> wallpaperMode, wallpaperSidecar, layerEdges, layerExclude;
         GLuint                           program = 0, vao = 0, vbo = 0;
-        GLuint                           patchProgram = 0, patchVao = 0, patchVbo = 0;
         GLuint                           filmProgram = 0, filmVao = 0, noiseTex = 0;
         std::unordered_map<int64_t, SFilm> films;
-        uint32_t                         fieldVersion = 1;
         std::vector<SShelf>              shelves;
         std::string                      loadedPath, lastMode;
         std::filesystem::file_time_type  stamp{};
@@ -263,7 +252,6 @@ namespace {
     }
 
     void shedShelf(SShelf& s) {
-        s.patches.clear();
         Glints::forget(glintId(s));
         std::vector<CCurvePile::SSpill> spills;
         s.pile.shed(spills);
@@ -551,7 +539,6 @@ namespace {
                 ++it;
         }
         g.fields.clear();
-        ++g.fieldVersion;
         g.loadedPath = path;
         g.haveStamp  = false;
         if (path.empty())
@@ -882,14 +869,6 @@ namespace {
             }
         if (!shelf)
             return;
-        SField* field = nullptr;
-        for (auto& f : g.fields)
-            if (f.mon.lock().get() == mon.get()) {
-                field = &f;
-                break;
-            }
-        const bool hasField = field && field->gw > 0;
-
         auto& film = g.films[mon->m_id];
         GLint prevProgram = 0, prevVao = 0, prevTex = 0, prevActive = 0;
         glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
@@ -926,27 +905,6 @@ namespace {
             shelf->dY1 = -1;
             film.depVer = shelf->depVer;
         }
-        if (hasField) {
-            if (!film.fieldTex || film.fw != field->gw || film.fh != field->gh) {
-                if (film.fieldTex)
-                    glDeleteTextures(1, &film.fieldTex);
-                glGenTextures(1, &film.fieldTex);
-                glBindTexture(GL_TEXTURE_2D, film.fieldTex);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, field->gw, field->gh, 0, GL_RED, GL_UNSIGNED_BYTE, field->w.data());
-                film.fw = field->gw;
-                film.fh = field->gh;
-                film.fieldVer = g.fieldVersion;
-            } else if (film.fieldVer != g.fieldVersion) {
-                glBindTexture(GL_TEXTURE_2D, film.fieldTex);
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, field->gw, field->gh, GL_RED, GL_UNSIGNED_BYTE, field->w.data());
-                film.fieldVer = g.fieldVersion;
-            }
-        }
-
         g_pHyprOpenGL->blend(true);
         glUseProgram(g.filmProgram);
         glBindVertexArray(g.filmVao);
@@ -961,14 +919,6 @@ namespace {
         glUniform3fv(glGetUniformLocation(g.filmProgram, "uShade"), 1, shade.data());
         glUniform3fv(glGetUniformLocation(g.filmProgram, "uAmb"), 1, shelf->amb.data());
         glUniform1f(glGetUniformLocation(g.filmProgram, "uAmbient"), Drifts::ambient());
-        glUniform1f(glGetUniformLocation(g.filmProgram, "uHasField"), hasField ? 1.F : 0.F);
-        if (hasField) {
-            glActiveTexture(GL_TEXTURE1);
-            glBindTexture(GL_TEXTURE_2D, film.fieldTex);
-            glUniform1i(glGetUniformLocation(g.filmProgram, "uField"), 1);
-            glUniform2f(glGetUniformLocation(g.filmProgram, "uFieldOffset"), field->ox, field->oy);
-            glUniform2f(glGetUniformLocation(g.filmProgram, "uFieldSpan"), field->sx, field->sy);
-        }
         glActiveTexture(GL_TEXTURE2);
         glBindTexture(GL_TEXTURE_2D, g.noiseTex);
         glUniform1i(glGetUniformLocation(g.filmProgram, "uNoise"), 2);
@@ -979,8 +929,6 @@ namespace {
         g_pHyprOpenGL->disableScissor();
 
         glActiveTexture(GL_TEXTURE2);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, 0);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, prevTex);
@@ -1003,20 +951,24 @@ namespace {
             if (m_stage == WALL)
                 drawFilm(ctx, mon);
 
-            static std::vector<SPatchGPU> patches;
-            patches.clear();
+            static std::vector<SSeg> segs;
+            segs.clear();
             for (auto& s : g.shelves) {
-                if (!s.visible || s.patches.empty() || !(s.kind == m_stage || (m_stage == WALL && s.kind == SPOTS)))
+                if (!s.visible || s.kind != m_stage || s.kind == SPOTS || s.pile.empty())
                     continue;
                 const auto m = s.mon.lock();
                 if (!m || m.get() != mon.get())
                     continue;
-                if (s.pile.points().size() >= 2)
-                    sampleAmbient(s, mon, ctx.m_data.damage);
-                for (const auto& p : s.patches)
-                    patches.push_back({p.x, p.y, p.r, p.seed, s.amb[0], s.amb[1], s.amb[2]});
+                sampleAmbient(s, mon, ctx.m_data.damage);
+                const auto& p = s.pile.points();
+                const auto  h = smoothed(s.pile.heights());
+                for (size_t i = 0; i + 1 < p.size(); ++i) {
+                    if (h[i] < .05F && h[i + 1] < .05F)
+                        continue;
+                    segs.push_back({p[i].x, p[i].y, p[i].nx, p[i].ny, p[i + 1].x, p[i + 1].y, p[i + 1].nx, p[i + 1].ny, h[i], h[i + 1], s.amb[0], s.amb[1], s.amb[2]});
+                }
             }
-            if (patches.empty())
+            if (segs.empty())
                 return {};
 
             GLint prevProgram = 0, prevVao = 0, prevBuffer = 0;
@@ -1025,21 +977,22 @@ namespace {
             glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
 
             g_pHyprOpenGL->blend(true);
-            glUseProgram(g.patchProgram);
-            glBindVertexArray(g.patchVao);
-            glBindBuffer(GL_ARRAY_BUFFER, g.patchVbo);
-            glBufferData(GL_ARRAY_BUFFER, patches.size() * sizeof(SPatchGPU), patches.data(), GL_STREAM_DRAW);
-            glUniform2f(glGetUniformLocation(g.patchProgram, "uRes"), mon->m_pixelSize.x, mon->m_pixelSize.y);
-            glUniform2f(glGetUniformLocation(g.patchProgram, "uOrigin"), mon->m_position.x, mon->m_position.y);
-            glUniform1f(glGetUniformLocation(g.patchProgram, "uScale"), mon->m_scale);
+            glUseProgram(g.program);
+            glBindVertexArray(g.vao);
+            glBindBuffer(GL_ARRAY_BUFFER, g.vbo);
+            glBufferData(GL_ARRAY_BUFFER, segs.size() * sizeof(SSeg), segs.data(), GL_STREAM_DRAW);
+            glUniform2f(glGetUniformLocation(g.program, "uRes"), mon->m_pixelSize.x, mon->m_pixelSize.y);
+            glUniform2f(glGetUniformLocation(g.program, "uOrigin"), mon->m_position.x, mon->m_position.y);
+            glUniform1f(glGetUniformLocation(g.program, "uScale"), mon->m_scale);
             const auto snow = Drifts::snowColor();
             const auto shade = Drifts::shadeColor();
-            glUniform4fv(glGetUniformLocation(g.patchProgram, "uSnow"), 1, snow.data());
-            glUniform3fv(glGetUniformLocation(g.patchProgram, "uShade"), 1, shade.data());
-            glUniform1f(glGetUniformLocation(g.patchProgram, "uAmbient"), Drifts::ambient());
+            glUniform4fv(glGetUniformLocation(g.program, "uSnow"), 1, snow.data());
+            glUniform3fv(glGetUniformLocation(g.program, "uShade"), 1, shade.data());
+            glUniform1f(glGetUniformLocation(g.program, "uAmbient"), Drifts::ambient());
+
             for (const auto& rect : ctx.m_data.damage.getRects()) {
                 g_pHyprOpenGL->scissor(ctx, &rect);
-                glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, patches.size());
+                glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, segs.size());
             }
             g_pHyprOpenGL->disableScissor();
 
@@ -1089,9 +1042,8 @@ namespace Surfaces {
         add(g.layerExclude = makeShared<CStringValue>("plugin:xmas:layer_exclude", "comma separated layer namespaces to ignore", "skwd-paper,depthscape:,wallpaper"));
     }
 
-    void initGL(GLuint program, GLuint patchProgram, GLuint filmProgram) {
+    void initGL(GLuint program, GLuint filmProgram) {
         g.program      = program;
-        g.patchProgram = patchProgram;
         g.filmProgram  = filmProgram;
         GLint prevVao = 0;
         glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prevVao);
@@ -1111,16 +1063,6 @@ namespace Surfaces {
         glEnableVertexAttribArray(3);
         glVertexAttribPointer(3, 3, GL_FLOAT, GL_FALSE, sizeof(SSeg), reinterpret_cast<void*>(offsetof(SSeg, r)));
         glVertexAttribDivisor(3, 1);
-        glGenVertexArrays(1, &g.patchVao);
-        glGenBuffers(1, &g.patchVbo);
-        glBindVertexArray(g.patchVao);
-        glBindBuffer(GL_ARRAY_BUFFER, g.patchVbo);
-        glEnableVertexAttribArray(0);
-        glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(SPatchGPU), reinterpret_cast<void*>(offsetof(SPatchGPU, x)));
-        glVertexAttribDivisor(0, 1);
-        glEnableVertexAttribArray(1);
-        glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(SPatchGPU), reinterpret_cast<void*>(offsetof(SPatchGPU, ar)));
-        glVertexAttribDivisor(1, 1);
         glGenVertexArrays(1, &g.filmVao);
         g.noiseTex = makeNoiseTex();
         glBindVertexArray(prevVao);
@@ -1128,15 +1070,12 @@ namespace Surfaces {
 
     void exitGL() {
         glDeleteProgram(g.program);
-        glDeleteProgram(g.patchProgram);
         glDeleteProgram(g.filmProgram);
         glDeleteVertexArrays(1, &g.filmVao);
         glDeleteTextures(1, &g.noiseTex);
         for (auto& [id, f] : g.films) {
             if (f.depTex)
                 glDeleteTextures(1, &f.depTex);
-            if (f.fieldTex)
-                glDeleteTextures(1, &f.fieldTex);
         }
         g.films.clear();
         g.filmProgram = 0;
@@ -1144,10 +1083,8 @@ namespace Surfaces {
         g.noiseTex = 0;
         glDeleteVertexArrays(1, &g.vao);
         glDeleteBuffers(1, &g.vbo);
-        glDeleteVertexArrays(1, &g.patchVao);
-        glDeleteBuffers(1, &g.patchVbo);
-        g.program = g.patchProgram = 0;
-        g.vao = g.vbo = g.patchVao = g.patchVbo = 0;
+        g.program = 0;
+        g.vao = g.vbo = 0;
         g.shelves.clear();
     }
 
@@ -1317,7 +1254,6 @@ namespace Surfaces {
                     Shovel::hit();
                     s.dirty = true;
                     const float sweep = (18.F + std::abs(moved.x) * 0.5F) * scale;
-                    std::erase_if(s.patches, [&](const SPatch& p) { return std::hypot(p.x - cursor.x, p.y - cursor.y) < sweep; });
                     Glints::forget(glintId(s), cursor.x, sweep);
                     for (const auto& sp : spills) {
                         s.spillAcc += sp.h;
@@ -1347,11 +1283,6 @@ namespace Surfaces {
                     });
                 continue;
             }
-            for (auto& p : s.patches)
-                if (p.r < p.target) {
-                    p.r = std::min(p.target, p.r + dt * 0.85F);
-                    s.dirty = true;
-                }
             if (s.visible && s.pile.area() > 0) {
                 const auto& p = s.pile.points();
                 const auto& h = s.pile.heights();
@@ -1370,74 +1301,40 @@ namespace Surfaces {
         }
     }
 
-    void spawnPatches(SShelf& s, int hit, float radius) {
-        const auto& p = s.pile.points();
-        if (hit < 0 || static_cast<size_t>(hit) >= p.size())
-            return;
-        const auto& q = p[hit];
-        const float tx = -q.ny, ty = q.nx;
-        const float h  = s.pile.heights()[hit];
-        const int   n  = 1 + rand() % 2;
-        for (int k = 0; k < n; ++k) {
-            const float rnd  = (rand() % 1000) / 1000.F;
-            const float tan  = ((rand() % 1000) / 1000.F - 0.5F) * (7.F + radius * 1.5F);
-            const float out  = ((rand() % 1000) / 1000.F) * (2.0F + std::min(h, 12.F) * 0.45F) - 2.5F;
-            const float size = (1.8F + std::min(h, 14.F) * 0.22F + radius * 0.35F) * (0.65F + 0.55F * rnd);
-            const float x = q.x + tx * tan + q.nx * out, y = q.y + ty * tan + q.ny * out;
-            // never drop older snow: a full shelf hardens the nearest pile instead
-            if (s.patches.size() >= 600) {
-                auto  best = s.patches.begin();
-                float bd   = 1e9F;
-                for (auto it = s.patches.begin(); it != s.patches.end(); ++it) {
-                    const float d = std::hypot(it->x - x, it->y - y);
-                    if (d < bd) {
-                        bd   = d;
-                        best = it;
-                    }
-                }
-                best->target = std::min(10.F, best->target + 0.5F);
-                continue;
-            }
-            s.patches.push_back({x, y, 0.55F, std::clamp(size, 2.0F, 8.5F), rnd});
-        }
-    }
-
     // The flake itself lands in the deposit grid, at exactly the point it touched.
-    void deposit(SShelf& s, float x, float y, float radius) {
-        if (s.dep.empty())
-            return;
-        const float fx = (x - s.dox) / s.dsx * s.dw;
-        const float fy = (y - s.doy) / s.dsy * s.dh;
-        const float rc = std::clamp(radius * 0.6F, 1.0F, 2.4F);
-        const int   R  = static_cast<int>(std::ceil(rc * 1.8F));
-        const int   cx = static_cast<int>(fx), cy = static_cast<int>(fy);
-        for (int dy = -R; dy <= R; ++dy) {
-            const int yy = cy + dy;
-            if (yy < 0 || yy >= s.dh)
-                continue;
-            for (int dx = -R; dx <= R; ++dx) {
-                const int xx = cx + dx;
-                if (xx < 0 || xx >= s.dw)
+    bool deposit(SShelf& s, const SField& f, float x, float y, float radius) {
+        const auto mon = f.mon.lock();
+        if (s.dep.empty() || !mon)
+            return false;
+        const int  cx    = static_cast<int>((x - s.dox) / s.dsx * s.dw);
+        const int  cy    = static_cast<int>((y - s.doy) / s.dsy * s.dh);
+        const auto solid = [&](int gx, int gy) {
+            const float u = ((gx + 0.5F) * s.dsx / s.dw - f.ox) / f.sx;
+            const float v = ((gy + 0.5F) * s.dsy / s.dh - f.oy) / f.sy;
+            return u >= 0 && u < 1 && v >= 0 && v < 1 && f.w[static_cast<int>(v * f.gh) * f.gw + static_cast<int>(u * f.gw)] > 0;
+        };
+        const int  mass    = static_cast<int>(std::clamp((110.F + radius * 35.F) * Drifts::rate(), 0.F, 255.F));
+        const int  maxRows = std::max(2, static_cast<int>(Drifts::maxHeight() / kDepCell));
+        const auto rows    = Deposit::add(s.dep, s.dw, s.dh, cx, cy, mass, maxRows, solid);
+        if (rows.y0 < 0)
+            return false;
+        for (int r = rows.y0; r <= rows.y1; ++r)
+            for (int gx = std::max(0, cx - 7); gx <= std::min(s.dw - 1, cx + 7); ++gx) {
+                const size_t idx = static_cast<size_t>(r) * s.dw + gx;
+                if (s.dep[idx] < Deposit::FULL)
                     continue;
-                const float d2 = (dx * dx + dy * dy) / (rc * rc);
-                if (d2 > 3.F)
-                    continue;
-                const size_t idx = static_cast<size_t>(yy) * s.dw + xx;
-                auto&        c   = s.dep[idx];
-                c = static_cast<uint8_t>(std::min(255, c + static_cast<int>(44.F * std::exp(-d2) + 0.5F)));
-                if (c >= 40) {
-                    if (s.hot.size() < 4096)
-                        s.hot.push_back(idx);
-                    else
-                        s.hot[rand() % 4096] = idx;
-                }
+                if (s.hot.size() < 4096)
+                    s.hot.push_back(idx);
+                else
+                    s.hot[rand() % 4096] = idx;
             }
-        }
-        s.dY0 = std::max(0, std::min(s.dY0, cy - R));
-        s.dY1 = std::min(s.dh - 1, std::max(s.dY1, cy + R));
+        s.dY0 = std::max(0, std::min(s.dY0, rows.y0));
+        s.dY1 = std::min(s.dh - 1, std::max(s.dY1, rows.y1));
         ++s.depVer;
-        const float reach = (R + 1) * kDepCell;
-        g_pHyprRenderer->damageBox({x - reach, y - reach, reach * 2, reach * 2});
+        // the film samples a few cells around, and the heap may have slid
+        const float px = (cx + 0.5F) * s.dsx / s.dw + s.dox;
+        g_pHyprRenderer->damageBox({px - 10 * kDepCell, s.doy + (rows.y0 - 6) * kDepCell, 20 * kDepCell, (rows.y1 - rows.y0 + 13) * kDepCell});
+        return true;
     }
 
     bool land(float x, float y0, float y1, float radius) {
@@ -1464,8 +1361,7 @@ namespace Surfaces {
                     continue;
                 for (auto& s : g.shelves)
                     if (s.kind == SPOTS && s.owner == mon.get()) {
-                        deposit(s, x, y1, radius);
-                        return true;
+                        return deposit(s, f, x, y1, radius);
                     }
                 break;
             }
@@ -1485,12 +1381,8 @@ namespace Surfaces {
             if (x < s.box.x - 4 || x > s.box.x + s.box.w + 4 || y1 < s.box.y - 4 || y0 > s.box.y + s.box.h + 4)
                 continue;
             std::vector<CCurvePile::SSpill> spills;
-            if (rand() % 5 < 2) // not every flake that could, sticks
+            if (!s.pile.land(x, y0, y1, radius, Drifts::rate(), spills))
                 continue;
-            int hit = -1;
-            if (!s.pile.land(x, y0, y1, radius, Drifts::rate(), spills, &hit))
-                continue;
-            spawnPatches(s, hit, radius);
             s.dirty = true;
             for (const auto& sp : spills) {
                 s.spillAcc += sp.h;
@@ -1528,7 +1420,7 @@ namespace Surfaces {
 
         bool any = false;
         for (const auto& s : g.shelves) {
-            if (!s.visible || !(s.kind == want || (want == WALL && s.kind == SPOTS)) || (s.kind != SPOTS && s.pile.area() <= 0 && s.patches.empty()))
+            if (!s.visible || !(s.kind == want || (want == WALL && s.kind == SPOTS)) || (s.kind != SPOTS && s.pile.area() <= 0))
                 continue;
             const auto m = s.mon.lock();
             if (m && m.get() == mon.get()) {
