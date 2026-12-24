@@ -7,12 +7,34 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace Geom {
 
-    enum eKind : int { LINE = 0, GLOW = 1, BULB = 2 };
+    // Primitive kinds, shared with prim.frag.
+    enum eKind : int { LINE = 0, GLOW = 1, BULB = 2, TEARDROP = 3, PEARL = 4, CRYSTAL = 5, MINI = 6, LANTERN = 7 };
+
+    constexpr int MAX_TONES = 4;
+
+    enum eShape : int { SHAPE_DROP = 0, SHAPE_PEARL, SHAPE_CRYSTAL, SHAPE_MINI, SHAPE_LANTERN, SHAPE_CAPSULE };
+
+    // Unknown names get the default.
+    inline eShape shapeFrom(std::string_view name) {
+        if (name == "pearl")
+            return SHAPE_PEARL;
+        if (name == "crystal")
+            return SHAPE_CRYSTAL;
+        if (name == "mini")
+            return SHAPE_MINI;
+        if (name == "lantern")
+            return SHAPE_LANTERN;
+        if (name == "capsule")
+            return SHAPE_CAPSULE;
+        return SHAPE_DROP;
+    }
+
 
     struct SPrim {
         float ax, ay, bx, by; // segment ends (a == b for a dot)
@@ -36,6 +58,11 @@ namespace Geom {
     inline SColor hex(unsigned v) {
         return {((v >> 16) & 255) / 255.F, ((v >> 8) & 255) / 255.F, (v & 255) / 255.F};
     }
+
+    struct SPalette {
+        std::array<SColor, MAX_TONES> base{}, focused{};
+        int                           count = 2;
+    };
 
     inline SColor mix(SColor a, SColor b, float t) {
         return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
@@ -74,7 +101,7 @@ namespace Geom {
     struct SBulb {
         float px, py, ex, ey, tx, ty, cx, cy; // on the wire, end of the stalk, lamp centre, its direction
         float rx, ry, s, phase, glow;
-        int   tone;
+        int   tone; // counts up along the wire; the palette wraps it
         bool  dying;
         int   strand;
     };
@@ -487,11 +514,11 @@ namespace Geom {
                 float       id = st.key * 97 + m_seed; // by key: lamps don't reshuffle when windows open
                 if (st.stub()) { // most torn ends are dark, some carry one failing lamp
                     if (st.pts.size() > 4 && rnd(id + 7) > 0.45F)
-                        lamp(st.pts[st.pts.size() - 3], st.pts[st.pts.size() - 4], id, true, rnd(id + 160) > 0.5F, n);
+                        lamp(st.pts[st.pts.size() - 3], st.pts[st.pts.size() - 4], id, true, static_cast<int>(rnd(id + 160) * MAX_TONES), n);
                     continue;
                 }
                 float  next = st.s0 + 8 + rnd(id) * 14;
-                int    tone = rnd(id + 160) > 0.5F; // the two colours take turns
+                int    tone = static_cast<int>(rnd(id + 160) * MAX_TONES); // the colours take turns
                 size_t i    = 1;
                 while (next < st.s0 + st.len) {
                     while (i < st.pts.size() - 1 && st.pts[i].s < next)
@@ -499,7 +526,7 @@ namespace Geom {
                     const auto& p = st.pts[i];
                     ++id;
                     if (p.z > 0)
-                        lamp(p, st.pts[i - 1], id, false, tone ^= 1, n);
+                        lamp(p, st.pts[i - 1], id, false, tone++, n);
                     next += p.dressed ? (rnd(id + 200) > 0.75F ? 6 : 15 + rnd(id + 240) * 26) : 48 + rnd(id + 240) * 40;
                 }
             }
@@ -611,8 +638,57 @@ namespace Geom {
             }
     }
 
+    // One lamp at the end of its stalk, in the chosen shape. `v` is how brightly it shines.
+    inline void emitLamp(std::vector<SPrim>& out, const SBulb& b, eShape shape, SColor tone, float v, float swell) {
+        const float cx = b.cx, cy = b.cy, ex = b.ex, ey = b.ey;
+        const auto  body = [&](float from, float len, float radius, eKind kind, float dx, float dy) {
+            out.push_back({ex + dx * from, ey + dy * from, ex + dx * (from + len), ey + dy * (from + len), radius, static_cast<float>(kind), tone.r, tone.g, tone.b, v});
+        };
+        const auto neck = [&](float len, float radius, SColor c) { line(out, ex, ey, ex + cx * len, ey + cy * len, radius, c, 1); };
+        const SColor brass = hex(0xB89A5E);
+
+        switch (shape) {
+            case SHAPE_DROP:
+                neck(1.4F, 1.05F, brass);
+                body(1.6F, 11 * swell, 3.3F * swell, TEARDROP, cx, cy);
+                break;
+            case SHAPE_PEARL:
+                neck(1.4F, 1.05F, brass);
+                body(1.6F, 6 * swell, 3.F * swell, PEARL, cx, cy);
+                break;
+            case SHAPE_CRYSTAL:
+                neck(1.4F, 1.05F, brass);
+                body(1.6F, 12 * swell, 2.8F * swell, CRYSTAL, cx, cy);
+                break;
+            case SHAPE_MINI: // a long slim holder with a small pointed bulb on its end
+                neck(5.5F, 1.2F, hex(0x3F5A45));
+                line(out, ex + cx * 4.6F, ey + cy * 4.6F, ex + cx * 5.6F, ey + cy * 5.6F, 1.45F, hex(0x6E8A6A), 1);
+                body(5.9F, 6.5F * swell, 1.8F * swell, MINI, cx, cy);
+                break;
+            case SHAPE_LANTERN: // hangs straight down whichever way its stalk points
+                body(-0.5F, 13 * swell, 3.8F * swell, LANTERN, 0, 1);
+                break;
+            case SHAPE_CAPSULE:
+                line(out, b.tx - cx * 1.7F, b.ty - cy * 1.7F, b.tx + cx * 1.7F, b.ty + cy * 1.7F, 1.9F, hex(0x2A2118), 1);
+                out.push_back({b.tx - cx * 1.7F, b.ty - cy * 1.7F, b.tx + cx * 1.7F, b.ty + cy * 1.7F, 2.3F * swell, BULB, tone.r, tone.g, tone.b, v});
+                break;
+        }
+    }
+
+    // Where the light of a lamp comes from.
+    inline std::pair<float, float> heart(const SBulb& b, eShape shape) {
+        switch (shape) {
+            case SHAPE_DROP: return {b.ex + b.cx * 6, b.ey + b.cy * 6};
+            case SHAPE_CRYSTAL: return {b.ex + b.cx * 7, b.ey + b.cy * 7};
+            case SHAPE_PEARL: return {b.ex + b.cx * 4.5F, b.ey + b.cy * 4.5F};
+            case SHAPE_MINI: return {b.ex + b.cx * 9, b.ey + b.cy * 9};
+            case SHAPE_LANTERN: return {b.ex, b.ey + 7};
+            default: return {b.tx, b.ty};
+        }
+    }
+
     template <typename F>
-    void emitLights(std::vector<SPrim>& out, const SPlan& plan, float t, float glow, const SWire& wire, const std::array<SColor, 2>& base, const std::array<SColor, 2>& focused, F&& tint) {
+    void emitLights(std::vector<SPrim>& out, const SPlan& plan, float t, float glow, const SWire& wire, const SPalette& palette, eShape shape, F&& tint) {
         out.clear();
         for (const auto& b : plan.bulbs) {
             const auto& st    = plan.strands[b.strand];
@@ -625,13 +701,13 @@ namespace Geom {
             const STint look    = tint(b.rx, b.ry);
             const float w       = look.focus;
             const float v       = std::min(1.F, breathe + w * 0.2F + fresh) * flicker * look.bright;
-            const auto  tone    = mix(base[b.tone], focused[b.tone], w);
+            const int   n       = b.tone % std::clamp(palette.count, 1, MAX_TONES);
+            const auto  tone    = mix(palette.base[n], palette.focused[n], w);
             const float radius  = (b.glow + fresh * 14) * (0.4F + glow) * (1 + w * 0.45F);
-            out.push_back({b.tx, b.ty, b.tx, b.ty, radius, GLOW, tone.r, tone.g, tone.b, std::min(1.F, v * glow * (1 + w * 0.5F))});
+            const auto [gx, gy] = heart(b, shape);
+            out.push_back({gx, gy, gx, gy, radius, GLOW, tone.r, tone.g, tone.b, std::min(1.F, v * glow * (1 + w * 0.5F))});
             line(out, b.px, b.py, b.ex, b.ey, 0.5F, wire.at(w), 1);
-            line(out, b.tx - b.cx * 1.7F, b.ty - b.cy * 1.7F, b.tx + b.cx * 1.7F, b.ty + b.cy * 1.7F, 1.9F, hex(0x2A2118), 1);
-            const float size = 2.3F + w * 0.4F;
-            out.push_back({b.tx - b.cx * 1.7F, b.ty - b.cy * 1.7F, b.tx + b.cx * 1.7F, b.ty + b.cy * 1.7F, size, BULB, tone.r, tone.g, tone.b, v});
+            emitLamp(out, b, shape, tone, v, 1 + w * 0.15F);
         }
     }
 }

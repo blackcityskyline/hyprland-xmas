@@ -549,7 +549,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                                                           });
     HyprlandAPI::addLuaFunction(handle, "xmas", "toggle", luaToggle);
 
-    return {"xmas", "New Year effects", "blackcityskyline", "1.1"};
+    return {"xmas", "New Year effects", "blackcityskyline", "1.2"};
 }
 
 APICALL EXPORT void PLUGIN_EXIT() {
