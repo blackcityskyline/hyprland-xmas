@@ -1,6 +1,14 @@
 #!/bin/sh
-# skwd postProcessing hook: let the drawing transition finish first (the
-# SegFormer field preparation is CPU-heavy and would starve its frames), then
-# prepare the freshly applied static wallpaper at low priority.
-sleep "${XMAS_SKWD_HOOK_DELAY:-7}"
+# skwd postProcessing hook. Let the drawing transition finish, then drop its
+# lingering transition layer (a later wallpaper switch would otherwise freeze
+# that transparent layer as a black handoff) and prepare the snow field.
+delay="${XMAS_SKWD_HOOK_DELAY:-7}"
+vk=""
+for p in $(pgrep -f 'skwd-wall-vk .*--transition-hold' 2>/dev/null); do
+    vk="$vk $p"
+done
+sleep "$delay"
+for p in $vk; do
+    kill "$p" 2>/dev/null || true
+done
 exec nice -n 19 "$HOME/.local/bin/xmas-prep" hook "$@"
