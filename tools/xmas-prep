@@ -17,17 +17,25 @@ def fail(msg):
     raise SystemExit(1)
 
 
+def snow_dir():
+    for p in (HERE / "snow", Path.home() / ".local/share/hyprland-xmas/snow"):
+        if (p / "analyze.py").is_file():
+            return p
+    return None
+
+
 def ensure_runtime(no_download):
     try:
         import onnxruntime  # noqa: F401
         import numpy  # noqa: F401
+        from scipy import ndimage  # noqa: F401
         from PIL import Image  # noqa: F401
         return
     except ImportError:
         pass
     venv = CACHE / "venv"
     py = venv / "bin/python"
-    if py.is_file() and subprocess.run([str(py), "-c", "import onnxruntime, numpy, PIL"], capture_output=True).returncode == 0:
+    if py.is_file() and subprocess.run([str(py), "-c", "import onnxruntime, numpy, scipy, PIL"], capture_output=True).returncode == 0:
         os.execve(str(py), [str(py), str(Path(__file__).resolve())] + sys.argv[1:], dict(os.environ, XMAS_PREP_VENV="1"))
     if no_download:
         fail("python onnxruntime/numpy/pillow missing and --no-download is set")
@@ -36,7 +44,7 @@ def ensure_runtime(no_download):
     if not py.is_file():
         print("creating runtime venv ...", file=sys.stderr)
         subprocess.check_call([sys.executable, "-m", "venv", "--system-site-packages", str(venv)])
-    subprocess.check_call([str(py), "-m", "pip", "install", "-q", "onnxruntime", "numpy", "pillow"])
+    subprocess.check_call([str(py), "-m", "pip", "install", "-q", "onnxruntime", "numpy", "scipy", "pillow"])
     env = dict(os.environ, XMAS_PREP_VENV="1")
     os.execve(str(py), [str(py), str(Path(__file__).resolve())] + sys.argv[1:], env)
 
@@ -337,6 +345,30 @@ def add_prepare_args(ap, image_required=True):
     ap.add_argument("--no-download", action="store_true", help="never download runtime/model")
 
 
+def field_from_model(image, drawing, width=256):
+    import numpy as np
+    from PIL import Image as I
+    sd = snow_dir()
+    if not sd:
+        raise RuntimeError("snow model files missing (run make install-tool)")
+    if str(sd) not in sys.path:
+        sys.path.insert(0, str(sd))
+    from analyze import analyze_images, ensure_model
+    from rules import build
+    layers = analyze_images(image, drawing, ensure_model())
+    snow = build(layers)
+    rate = np.clip(snow["rate"], 0.0, 1.0)
+    # the field carries relative catch weight: expose each wallpaper to the
+    # same 0..1 range instead of leaving sparse scenes barely catching anything
+    rate = np.clip(rate / max(float(np.percentile(rate, 98)), 0.15), 0.0, 1.0)
+    rate[rate < 0.14] = 0.0
+    h, w = rate.shape
+    gh = max(1, round(h * width / w))
+    im = I.fromarray((rate * 255.0).astype(np.uint8), mode="L").resize((width, gh), I.Resampling.BOX)
+    print(f"snow model field {width}x{gh}", file=sys.stderr)
+    return {"w": width, "h": gh, "data": list(im.tobytes())}
+
+
 def prepare(a, image):
     image = Path(image).expanduser().resolve()
     if not image.is_file():
@@ -362,12 +394,17 @@ def prepare(a, image):
     if drawing:
         try:
             import numpy  # noqa: F401
+            from scipy import ndimage  # noqa: F401
             from PIL import Image  # noqa: F401
         except ImportError:
             ensure_runtime(a.no_download)
         mask, weight = mask_from_drawing(drawing, a.threshold)
         spots = spots_from_mask(mask, weight)
-        field = field_from_weight(weight)
+        try:
+            field = field_from_model(image, drawing)
+        except Exception as e:
+            print(f"snow model unavailable ({e}); falling back to drawing field", file=sys.stderr)
+            field = field_from_weight(weight)
         common += ["--no-snap"]
     else:
         ensure_runtime(a.no_download)

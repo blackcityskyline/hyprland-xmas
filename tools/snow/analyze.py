@@ -79,8 +79,12 @@ def segment(photo, model, with_confidence=False):
 
 def analyze(folder, model=None):
     folder = Path(folder)
-    photo = load(next(folder.glob("wallpaper.*")))
-    drawing = load(folder / "skwd/drawing.png")
+    return analyze_images(next(folder.glob("wallpaper.*")), folder / "skwd/drawing.png", model)
+
+
+def analyze_images(photo_path, drawing_path, model=None):
+    photo = load(photo_path)
+    drawing = load(drawing_path)
     lum = photo @ np.array([0.299, 0.587, 0.114], np.float32)
     near = np.clip(guided(lum, 1 - drawing[..., 2], 6), 0, 1)
 

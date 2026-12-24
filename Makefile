@@ -11,6 +11,8 @@ install-tool:
 	install -m 755 tools/xmas-prep $(HOME)/.local/bin/xmas-prep
 	install -m 755 tools/prep.py $(HOME)/.local/share/hyprland-xmas/prep.py
 	install -m 755 tools/xmas-skwd-hook $(HOME)/.local/bin/xmas-skwd-hook
+	install -d $(HOME)/.local/share/hyprland-xmas/snow
+	install -m 644 tools/snow/analyze.py tools/snow/rules.py tools/snow/render.py $(HOME)/.local/share/hyprland-xmas/snow/
 
 test:
 	$(CXX) -std=c++2b -O2 -Wall -Wextra -I src tests/curve_test.cpp -o /tmp/xmas_curve_test && /tmp/xmas_curve_test
