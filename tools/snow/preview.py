@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from analyze import H, W, analyze
+from analyze import H, W, analyze, ensure_model
 from render import render
 from rules import build
 
@@ -17,14 +17,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("refs")
     ap.add_argument("out")
-    ap.add_argument("--model", help="ADE20K segmentation model (ONNX)")
+    ap.add_argument("--model", help="ADE20K segmentation model (ONNX); default: cached/local SegFormer-b0")
+    ap.add_argument("--no-model", action="store_true", help="run depth-only without the segmentation model")
     a = ap.parse_args()
+    model = None if a.no_model else (a.model or ensure_model())
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     folders = sorted(d for d in Path(a.refs).iterdir() if (d / "skwd/drawing.png").is_file())
     finals = []
     for d in folders:
-        layers = analyze(d, a.model)
+        layers = analyze(d, model)
         snow = build(layers)
         rate = (snow["rate"] * 255).astype("uint8")
         Image.fromarray(rate).save(out / f"{d.name}-rate.png")

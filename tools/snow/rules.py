@@ -10,10 +10,20 @@ from analyze import H, W
 
 # material -> (dusting on any face, gain on ledges and level ground)
 CATCH = {
-    "sky": (0.0, 0.0), "water": (0.0, 0.0), "ground": (0.55, 0.45), "vegetation": (0.34, 0.75),
-    "rock": (0.24, 0.70), "structure": (0.05, 0.85), "living": (0.10, 0.30), "light": (0.30, 0.55),
+    "sky": (0.0, 0.0), "water": (0.0, 0.0),
+    "ground": (0.50, 0.45), "pavement": (0.10, 0.20),
+    "tree": (0.34, 0.75), "plant": (0.08, 0.20),
+    "rock": (0.24, 0.70),
+    "building": (0.07, 0.80), "wall": (0.02, 0.10),
+    "living": (0.08, 0.28), "light": (0.10, 0.25),
 }
-UNKNOWN = (0.20, 0.70)
+# how much a level surface of each material can hold; walls and square facades
+# only hold snow on real ledges, not over the whole plane
+LEVEL = {
+    "ground": 0.90, "pavement": 0.25, "tree": 0.40, "plant": 0.25, "rock": 0.85,
+    "building": 0.12, "wall": 0.0, "living": 0.20, "light": 0.0,
+}
+UNKNOWN = (0.04, 0.18)
 
 
 def up(a, k):  # the value k px above
@@ -40,16 +50,16 @@ def build(layers, seed=3):
     surface = np.maximum(ramp(nd.gaussian_filter(lum, 3), 0.025, 0.09), ramp(near, 0.3, 0.6))
 
     dust = np.zeros((H, W), np.float32)
-    gain = np.zeros((H, W), np.float32)
+    ledgeGain = np.zeros((H, W), np.float32)
     known = np.zeros((H, W), np.float32)
     for name, mask in classes.items():
         d, g = CATCH[name]
         dust += mask * d
-        gain += mask * g
+        ledgeGain += mask * g * np.maximum(ledge, LEVEL.get(name, 0.5) * level)
         known += mask
     rest = np.clip(1 - known, 0, 1)
     dust += rest * UNKNOWN[0]
-    gain += rest * UNKNOWN[1]
+    ledgeGain += rest * UNKNOWN[1] * np.maximum(ledge, 0.35 * level)
 
     rng = np.random.default_rng(seed)
 
@@ -58,6 +68,11 @@ def build(layers, seed=3):
         return (n - n.mean()) / n.std()
 
     clump = np.clip(1 + 0.2 * noise(10) + 0.16 * noise(4), 0.4, 1.6)
-    rate = surface * (dust * (0.6 + 0.4 * near) + gain * np.maximum(ledge, 0.8 * level)) * (1 - 0.6 * shelter) * clump
-    rate *= 1 - classes.get("sky", 0)
+    water = nd.gaussian_filter(classes.get("water", 0), 2.5)
+    sky = nd.gaussian_filter(classes.get("sky", 0), 2.5)
+    rate = surface * (dust * (0.6 + 0.4 * near) + ledgeGain) * (1 - 0.6 * shelter) * clump
+    rate *= 1 - np.clip(sky * 2.0, 0, 1)
+    rate *= 1 - np.clip(water * 2.5, 0, 1)
+    if layers.get("abstract"):
+        rate = np.zeros_like(rate)
     return {"rate": np.clip(rate, 0, 1), "shade": np.clip(shelter, 0, 1), "grain": noise(0.6), "noise": noise(1.6)}
