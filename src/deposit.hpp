@@ -1,7 +1,7 @@
 #pragma once
-// Snow packed into a grid over the wallpaper. A flake does not stay where it
-// touched: it sinks until it rests on something, so snow builds solid heaps
-// instead of speckles. No Hyprland or GL here.
+// Snow packed into a grid over the wallpaper. A flake does not stay where it was
+// caught: it lies down on the top edge of that surface, so snow builds solid
+// heaps instead of speckles. No Hyprland or GL here.
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
