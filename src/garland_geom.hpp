@@ -3,6 +3,7 @@
 // The gaps between windows are a road network and the wire is a tree on it: every window hangs
 // its own run off the nearest point that is already wired. Stubs are torn dead ends.
 // Coordinates are logical px relative to the monitor.
+#include "garland_score.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -12,7 +13,8 @@
 
 namespace Geom {
 
-    enum eKind : int { LINE = 0, GLOW = 1, BULB = 2 };
+    // Primitive kinds, shared with prim.frag.
+    enum eKind : int { LINE = 0, GLOW = 1, BULB = 2, MINI = 3, ICICLE = 4, BALL = 5, LANTERN = 6 };
 
     struct SPrim {
         float ax, ay, bx, by; // segment ends (a == b for a dot)
@@ -36,6 +38,12 @@ namespace Geom {
     inline SColor hex(unsigned v) {
         return {((v >> 16) & 255) / 255.F, ((v >> 8) & 255) / 255.F, (v & 255) / 255.F};
     }
+
+    // Up to four colours at rest and four at the focused window.
+    struct SPalette {
+        std::array<SColor, Score::MAX_TONES> base{}, focused{};
+        int                                  count = Score::MAX_TONES;
+    };
 
     inline SColor mix(SColor a, SColor b, float t) {
         return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t};
@@ -72,11 +80,15 @@ namespace Geom {
     };
 
     struct SBulb {
-        float px, py, ex, ey, tx, ty, cx, cy; // on the wire, end of the stalk, lamp centre, its direction
-        float rx, ry, s, phase, glow;
+        float px, py;             // on the wire
+        float rx, ry, s, phase;
         int   tone;
         bool  dying;
         int   strand;
+        int   body   = Score::DOT;
+        float len    = 4, radius = 2, drop = 4, tilt = 0;
+        int   phrase = 0;
+        bool  hero   = false;
     };
 
     struct SPlan {
@@ -88,8 +100,8 @@ namespace Geom {
 
     class CPlanter {
       public:
-        CPlanter(const std::vector<SWindow>& windows, float screenW, float screenH, int seed, float half = -1) :
-            m_wins(windows), m_w(screenW), m_h(screenH), m_seed(seed), m_half(half) {}
+        CPlanter(const std::vector<SWindow>& windows, float screenW, float screenH, int seed, float half = -1, const Score::SRules& rules = {}) :
+            m_wins(windows), m_w(screenW), m_h(screenH), m_seed(seed), m_half(half), m_rules(rules) {}
 
         SPlan plant() {
             m_plan = {};
@@ -131,6 +143,7 @@ namespace Geom {
         float                                        m_w, m_h;
         int                                          m_seed;
         float                                        m_half;
+        Score::SRules                                m_rules;
         SPlan                                        m_plan;
         std::vector<SNode>                           m_nodes;
         std::vector<SEdge>                           m_edges;
@@ -470,38 +483,118 @@ namespace Geom {
             }
         }
 
-        void lamp(const SPoint& p, const SPoint& q, float id, bool dying, int tone, int strand) {
-            const float d  = std::max(std::hypot(p.x - q.x, p.y - q.y), 0.001F);
-            const float sd = rnd(id) > 0.5F ? 1 : -1;
-            const float nx = -(p.y - q.y) / d * sd, ny = (p.x - q.x) / d * sd;
-            const float ang = std::atan2(ny + 0.7F, nx) + (rnd(id + 40) - 0.5F) * 1.1F;
-            const float cx = std::cos(ang), cy = std::sin(ang), len = 3 + rnd(id + 80) * 4;
-            const float ex = p.x + cx * len, ey = p.y + cy * len;
-            m_plan.bulbs.push_back({p.x, p.y, ex, ey, ex + cx * 3, ey + cy * 3, cx, cy, p.rx, p.ry, p.s, id, 13 + rnd(id + 120) * 9, tone, dying, strand});
+        struct SSpot {
+            float x, y, r;
+        };
+
+        void lamp(const SPoint& p, const Score::SItem& item, float id, int strand) {
+            m_plan.bulbs.push_back({p.x, p.y, p.rx, p.ry, p.s, id, item.tone, false, strand, item.body, item.len, item.radius, item.drop, item.tilt, item.phrase, item.hero});
         }
 
-        // Lights sit unevenly: dense on the dressed runs, sparse along the way.
+        // Puts one composed item on the wire. What has no room turns into a point or stays out.
+        // Returns whether the item went up as written.
+        bool place(size_t n, Score::SItem item, float id, std::vector<SSpot>& taken) {
+            const auto& st = m_plan.strands[n];
+            size_t      i  = 1;
+            while (i < st.pts.size() - 1 && st.pts[i].s < st.s0 + item.at)
+                ++i;
+            if (item.hero) { // the big one looks for open air near its turn, low in a sag
+                float best = 1e9F, drop = item.drop;
+                for (const float shorten : {1.F, 0.4F, 0.F}) {
+                    for (size_t k = 1; k < st.pts.size(); ++k) {
+                        const auto &c = st.pts[k], &prev = st.pts[k - 1];
+                        const float low = c.y + item.drop * shorten + item.len;
+                        if (c.z <= 0 || std::abs(c.y - prev.y) > std::abs(c.x - prev.x) || c.x < item.radius || c.x > m_w - item.radius || low > m_h - 2 || inText(c.x, low))
+                            continue;
+                        const float cost = std::abs(c.s - st.s0 - item.at) - c.y * 4;
+                        if (cost < best) {
+                            best = cost;
+                            i    = k;
+                            drop = item.drop * shorten;
+                        }
+                    }
+                    if (best < 1e9F)
+                        break;
+                }
+                item.drop = drop;
+            }
+            const auto &p = st.pts[i], &q = st.pts[i - 1];
+            if (p.z <= 0)
+                return false;
+            const bool vertical = std::abs(p.y - q.y) > std::abs(p.x - q.x) * 1.2F;
+            bool       whole    = true;
+            const auto toDot    = [&] {
+                whole       = false;
+                item.body   = Score::DOT;
+                item.hero   = false;
+                item.radius = std::min(item.radius, 2.2F);
+                item.len    = item.radius * 2;
+                item.drop   = std::min(item.drop, 6.F);
+            };
+            if (item.body != Score::DOT) {
+                if (vertical) { // a narrow side: smaller and closer
+                    item.len *= 0.8F;
+                    item.radius *= 0.8F;
+                    item.drop *= 0.4F;
+                }
+                if (p.y + item.drop + item.len > m_h - 2 || inText(p.x, p.y + item.drop + item.len)) { // no room below: up close and smaller
+                    item.drop       = 0;
+                    const float fit = std::clamp((m_h - 3 - p.y) / item.len, 0.F, 1.F);
+                    item.len *= fit;
+                    item.radius *= fit;
+                    if (fit < 0.55F || inText(p.x, p.y + item.len))
+                        toDot();
+                }
+                if (item.body != Score::DOT && (p.x < item.radius + 1 || p.x > m_w - item.radius - 1))
+                    toDot();
+            }
+            // icicles of a fringe stand shoulder to shoulder, the rest keep their distance
+            const auto spot = [&] {
+                const float r = item.body == Score::ICICLE || item.body == Score::MINI ? 1.8F : item.radius + 0.8F;
+                return SSpot{p.x, p.y + item.drop + item.len / 2, r};
+            };
+            const auto crowded = [&] {
+                const auto a = spot();
+                return std::any_of(taken.begin(), taken.end(), [&](const SSpot& o) { return std::hypot(o.x - a.x, o.y - a.y) < (o.r + a.r) * 0.85F; });
+            };
+            if (crowded()) {
+                if (item.body == Score::DOT)
+                    return false;
+                toDot();
+                if (crowded())
+                    return false;
+            }
+            taken.push_back(spot());
+            lamp(p, item, id, n);
+            return whole;
+        }
+
+        // Each strand is written out in the phrases of the style; a window gets one big piece.
         void lamps() {
+            std::vector<SSpot> taken;
+            std::vector<int>   heroes; // windows that already have theirs
             for (size_t n = 0; n < m_plan.strands.size(); ++n) {
                 const auto& st = m_plan.strands[n];
-                float       id = st.key * 97 + m_seed; // by key: lamps don't reshuffle when windows open
+                const float id = st.key * 97 + m_seed; // by key: lamps don't reshuffle when windows open
                 if (st.stub()) { // most torn ends are dark, some carry one failing lamp
-                    if (st.pts.size() > 4 && rnd(id + 7) > 0.45F)
-                        lamp(st.pts[st.pts.size() - 3], st.pts[st.pts.size() - 4], id, true, rnd(id + 160) > 0.5F, n);
+                    if (st.pts.size() > 4 && rnd(id + 7) > 0.45F) {
+                        lamp(st.pts[st.pts.size() - 3], {0, Score::DOT, 4, 2, 4, 0, static_cast<int>(rnd(id + 160) * m_rules.tones), static_cast<int>(st.key) * 64}, id, n);
+                        m_plan.bulbs.back().dying = true;
+                    }
                     continue;
                 }
-                float  next = st.s0 + 8 + rnd(id) * 14;
-                int    tone = rnd(id + 160) > 0.5F; // the two colours take turns
-                size_t i    = 1;
-                while (next < st.s0 + st.len) {
-                    while (i < st.pts.size() - 1 && st.pts[i].s < next)
-                        ++i;
-                    const auto& p = st.pts[i];
-                    ++id;
-                    if (p.z > 0)
-                        lamp(p, st.pts[i - 1], id, false, tone ^= 1, n);
-                    next += p.dressed ? (rnd(id + 200) > 0.75F ? 6 : 15 + rnd(id + 240) * 26) : 48 + rnd(id + 240) * 40;
-                }
+                const bool dressed = st.kind == DRESS || st.kind == EDGE;
+                const int  wid     = static_cast<int>(st.key / 8);
+                const bool mayHero = st.kind == DRESS && st.len > 160 && std::find(heroes.begin(), heroes.end(), wid) == heroes.end();
+                auto       items   = Score::compose(st.len, dressed, m_rules, static_cast<uint32_t>(st.key * 2971 + m_seed * 101), mayHero);
+                for (auto& item : items)
+                    item.phrase += static_cast<int>(st.key) * 64;
+                for (size_t k = 0; k < items.size(); ++k) // the big one first: the rest make room for it
+                    if (items[k].hero && place(n, items[k], id + k, taken))
+                        heroes.push_back(wid);
+                for (size_t k = 0; k < items.size(); ++k)
+                    if (!items[k].hero)
+                        place(n, items[k], id + k, taken);
             }
         }
     };
@@ -611,9 +704,18 @@ namespace Geom {
             }
     }
 
+    // Where the light of a body sits, below the end of its thread.
+    inline float heart(int body, float len) {
+        return body == Score::DOT ? 0.F : body == Score::ICICLE ? len * 0.3F : len * 0.55F;
+    }
+
+    // `show`: 0 the lamps only breathe, else the seed of the light scenes.
     template <typename F>
-    void emitLights(std::vector<SPrim>& out, const SPlan& plan, float t, float glow, const SWire& wire, const std::array<SColor, 2>& base, const std::array<SColor, 2>& focused, F&& tint) {
+    void emitLights(std::vector<SPrim>& out, const SPlan& plan, float t, float glow, const SWire& wire, const SPalette& palette, F&& tint, int style,
+                    uint32_t show) {
         out.clear();
+        const float g     = std::clamp(glow, 0.F, 1.F);
+        const int   tones = std::clamp(palette.count, 1, Score::MAX_TONES);
         for (const auto& b : plan.bulbs) {
             const auto& st    = plan.strands[b.strand];
             const float along = b.s - st.s0;
@@ -621,17 +723,47 @@ namespace Geom {
                 continue;
             const float fresh   = st.grown < st.len ? std::max(0.F, 1 - (st.grown - along) / 90) : 0;
             const float flicker = !b.dying ? 1.F : std::sin(t * 13 + b.phase) * std::sin(t * 3.1F + b.phase * 2) > 0.35F ? 0.55F : 0.08F;
-            const float breathe = 0.76F + 0.18F * std::sin(t * 0.9F - b.s * 0.011F) + 0.06F * std::sin(t * 2.3F + b.phase);
+            const float own     = show ? Score::level(t, {b.s, plan.total, b.phase, b.phrase, b.hero}, style, show) :
+                                         0.76F + 0.18F * std::sin(t * 0.9F - b.s * 0.011F) + 0.06F * std::sin(t * 2.3F + b.phase);
             const STint look    = tint(b.rx, b.ry);
             const float w       = look.focus;
-            const float v       = std::min(1.F, breathe + w * 0.2F + fresh) * flicker * look.bright;
-            const auto  tone    = mix(base[b.tone], focused[b.tone], w);
-            const float radius  = (b.glow + fresh * 14) * (0.4F + glow) * (1 + w * 0.45F);
-            out.push_back({b.tx, b.ty, b.tx, b.ty, radius, GLOW, tone.r, tone.g, tone.b, std::min(1.F, v * glow * (1 + w * 0.5F))});
-            line(out, b.px, b.py, b.ex, b.ey, 0.5F, wire.at(w), 1);
-            line(out, b.tx - b.cx * 1.7F, b.ty - b.cy * 1.7F, b.tx + b.cx * 1.7F, b.ty + b.cy * 1.7F, 1.9F, hex(0x2A2118), 1);
-            const float size = 2.3F + w * 0.4F;
-            out.push_back({b.tx - b.cx * 1.7F, b.ty - b.cy * 1.7F, b.tx + b.cx * 1.7F, b.ty + b.cy * 1.7F, size, BULB, tone.r, tone.g, tone.b, v});
+            const float v       = std::clamp((own + w * 0.12F + fresh) * flicker * look.bright, 0.F, 1.F);
+            const int   n       = b.tone % tones;
+            const auto  tone    = mix(palette.base[n], palette.focused[n], w);
+
+            const float dx = std::sin(b.tilt), dy = std::cos(b.tilt);
+            const float ex = b.px + dx * b.drop, ey = b.py + dy * b.drop; // end of the thread
+            if (b.drop > 0.5F)
+                line(out, b.px, b.py, ex, ey, 0.5F, wire.at(w, 1.2F), 1);
+
+            const float mid    = heart(b.body, b.len);
+            const float halo   = b.body == Score::DOT ? 4.F + b.radius * 4.5F : b.body == Score::ICICLE ? b.len * 0.75F : b.radius * 3.2F;
+            const float power  = b.body == Score::BALL ? 0.4F : b.body == Score::LANTERN ? 0.85F : b.body == Score::ICICLE ? 0.5F : 1.F;
+            const float radius = (halo + fresh * 14) * (0.4F + g) * (1 + w * 0.35F);
+            out.push_back({ex + dx * mid, ey + dy * mid, ex + dx * mid, ey + dy * mid, radius, GLOW, tone.r, tone.g, tone.b, std::min(1.F, v * g * power * (1 + w * 0.4F))});
+
+            const auto dim  = mix({0.08F, 0.07F, 0.07F}, tone, std::clamp(v * 1.3F, 0.F, 1.F)); // unlit glass is dim, not a hole
+            const auto body = [&](float from, eKind kind, SColor c) {
+                out.push_back({ex + dx * from, ey + dy * from, ex + dx * (from + b.len), ey + dy * (from + b.len), b.radius, static_cast<float>(kind), c.r, c.g, c.b, 1});
+            };
+            const auto neck = [&](float len, float r, SColor c) { line(out, ex, ey, ex + dx * len, ey + dy * len, r, c, 1); };
+
+            switch (b.body) {
+                case Score::MINI: // a slim holder and a small pointed bulb
+                    neck(3.F, 1.35F, wire.at(w, 1.3F));
+                    body(2.8F, MINI, dim);
+                    break;
+                case Score::ICICLE:
+                    neck(1.F, b.radius * 0.7F, mix(dim, {1, 1, 1}, 0.3F));
+                    body(0.6F, ICICLE, dim);
+                    break;
+                case Score::BALL: // cap, then the glass
+                    neck(2.6F, std::max(1.4F, b.radius * 0.34F), hex(0xB89A5E));
+                    body(2.2F, BALL, mix(tone, {0, 0, 0}, 0.35F * (1 - v))); // glass keeps its colour in the dark
+                    break;
+                case Score::LANTERN: body(0.F, LANTERN, dim); break;
+                default: out.push_back({ex, ey, ex, ey, b.radius + w * 0.3F, BULB, dim.r, dim.g, dim.b, 1});
+            }
         }
     }
 }
